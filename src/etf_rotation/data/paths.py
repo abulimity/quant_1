@@ -22,7 +22,8 @@ def _p(name: str, default: Path) -> Path:
 
     覆盖方式（便于在不改代码的前提下指向别处的数据快照）：
         ETF_BARS_PARQUET / ETF_ADJ_PARQUET / ETF_SYMBOLS_PARQUET /
-        ETF_INDEX_PARQUET / ETF_FETCHED_DIR / ETF_WAREHOUSE_DUCKDB
+        ETF_INDEX_PARQUET / ETF_FETCHED_DIR / ETF_WAREHOUSE_DUCKDB /
+        ETF_YAHOO_BARS_PARQUET / ETF_YAHOO_SYMBOLS_PARQUET / ETF_YAHOO_CALENDAR_PARQUET
     """
     v = os.environ.get(name)
     return Path(v) if v else default
@@ -40,3 +41,8 @@ IDX = _p("ETF_INDEX_PARQUET", ROOT / "data/bronze/tushare/tushare_index-86318b52
 FETCHED = _p("ETF_FETCHED_DIR", ROOT / "data/bronze/tushare/etf_rotation")
 # 仓库（duckdb）：curate 后的 close_adj / bars_daily / trading_calendar 等
 WAREHOUSE = _p("ETF_WAREHOUSE_DUCKDB", ROOT / "data/warehouse.duckdb")
+
+# yahoo 补充源（只落 bronze，不进 warehouse）：港美 ETF 日线、标的表、日历
+YAHOO_BARS = _p("ETF_YAHOO_BARS_PARQUET", ROOT / "data/bronze/yahoo/bars_daily.parquet")
+YAHOO_SYMBOLS = _p("ETF_YAHOO_SYMBOLS_PARQUET", ROOT / "data/bronze/yahoo/symbols.parquet")
+YAHOO_CALENDAR = _p("ETF_YAHOO_CALENDAR_PARQUET", ROOT / "data/bronze/yahoo/trading_calendar.parquet")
