@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased · feat: 数据源 provider 抽象层（tushare + yahoo）
+
+- 新增 `data/providers/` 包：`Provider` 协议与固定 12 列 bar 长表契约，`validate_bars` 拒绝缺列/多列/带时区 `ts`/重复 `(ticker, ts)`/非正因子/负成交量。
+- 新增 `data/sources.py`：各源 bronze 落盘位置与 `feeds_warehouse` 声明。`data_snapshot_id` 只枚举进 warehouse 的源，抓一次补充源不换历史 run 身份（`cbcc8bf8953b` 未变）。
+- tushare 迁成 provider（成交量单位 `lot`，累计复权因子），`data/ingest.py` 保留原公开签名与 3 次/1.5 秒重试。
+- 新增 yahoo provider（港美 ETF，`share` 单位，`Adj Close / Close` 比例因子）。抓数走 `Ticker.history` 并自己退避，不用 `yf.download`（它会吞掉 `YFRateLimitError`）。
+- `curate` 支持多源：`amount_from_volume`、`merge_sources`、`assign_symbol_ids`、`calendar_for_exchange`、`load_contract`。写库时 `currency` / `exchange` / `calendar` 取真值，`symbols` 新增 `volume_unit` 列，`symbol_id` 就地保留。
+- 重建 warehouse 后 `bars_daily` / `close_adj` / `symbols` 三表指纹与改前逐值一致（2724037 行，2861 标的），`data_snapshot_id` 仍为 `cbcc8bf8953b`。
+- 新增 `scripts/fetch_yahoo.py`（只写 bronze，原子替换）与 `scripts/crosscheck_sources.py`（双源日收益对照）。实测 513100.SH 对 513100.SS 日收益相关 0.9939，518880.SH 对 518880.SS 为 0.9999。
+- 文档：新增 `docs/数据源接入.md`，`docs/assumptions.md` 加 H11。
+
 ## Unreleased · fix: 审计整改（证据链 / 派生镜像 / 计划尾巴）
 
 - 证据链：campaign trial 按 `run_id` 去重（49 成员位 → 40 唯一搜索 trial）；`family.json` 记录 `git_dirty/dirty_hash`，脏工作区 run 与脏 family 移出 DSR 分母；`verify_families` 校验成员 git_sha/data_snapshot_id/execution 一致性并告警 equity 首行 NaN。

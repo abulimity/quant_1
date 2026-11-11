@@ -24,6 +24,12 @@
   - `python scripts/fetch_data.py` —— 指数（中证2000/中证红利/上证/创业板/沪深300）与 ETF fund_basic
 - 已有 bronze 快照时无需重新拉取；数据路径可用环境变量覆盖：
   `ETF_BARS_PARQUET` / `ETF_ADJ_PARQUET` / `ETF_SYMBOLS_PARQUET` / `ETF_INDEX_PARQUET` / `ETF_FETCHED_DIR`（写入 `.env` 即可生效）。
+- 港美 ETF 补充源（yahoo，只落 bronze，不进 warehouse）：
+  - `.venv\Scripts\python.exe scripts\fetch_yahoo.py 2015-01-01 2026-07-31` —— 抓日线与标的表到 `data/bronze/yahoo/`
+  - `.venv\Scripts\python.exe scripts\crosscheck_sources.py` —— 双源日收益对照，产物写 `reports/source_crosscheck.json`
+  - 落盘路径可用 `ETF_YAHOO_BARS_PARQUET` / `ETF_YAHOO_SYMBOLS_PARQUET` / `ETF_YAHOO_CALENDAR_PARQUET` 覆盖；yahoo 不需要 token
+- 回测读 `warehouse.duckdb`，bronze 只供指数与基础信息。改 bronze 后必须重跑
+  `scripts/curate_data.py`，否则回测仍用旧数据。多源结构与加源步骤见 `docs/数据源接入.md`。
 
 ## 运行
 
