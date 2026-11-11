@@ -25,7 +25,7 @@ from pathlib import Path
 
 import duckdb
 
-from etf_rotation.data import paths
+from etf_rotation.data import paths, sources
 
 # warehouse 指纹覆盖的表与列（与 curate_data.py 写入的表一致）。
 # 列清单固定：新增列不影响 id，除非显式加入这里（避免 curate 的元信息列污染身份）。
@@ -168,18 +168,24 @@ def verify_warehouse(con=None, strict: bool = False) -> None:
         print("WARNING " + msg)
 
 
+def _snapshot_inputs() -> list[Path]:
+    """快照覆盖的输入文件：进 warehouse 的源的 bronze 文件，加上 manifest。
+
+    「哪些文件」由 `data/sources.py` 声明。只做补充、不进主表的源（本期是 yahoo）
+    不在其中，抓一次补充源不会换掉历史 run 的身份。
+    """
+    files = sources.warehouse_inputs()
+    if MANIFEST.exists():
+        files.append(MANIFEST)
+    return files
+
+
 def data_snapshot_id() -> str:
     """回测输入数据的内容快照 id。
 
-    覆盖 pipeline 实际读取的 bronze 输入：ETF 行情/复权/标的、指数日线、
-    以及补充拉取目录（中证2000/中证红利/fund_basic）；若 warehouse 指纹清单
-    已存在，也并入其哈希，这样「同一批 bronze 但 warehouse 被重建/篡改」
-    同样会得到新的 snapshot id。warehouse.duckdb 本身不入快照（体积大且
-    可由 bronze 重建，清单已覆盖其内容）。
+    覆盖进 warehouse 的源的 bronze 输入（ETF 行情/复权/标的、指数日线、补充拉取
+    目录），若 warehouse 指纹清单已存在，也并入其哈希，这样「同一批 bronze 但
+    warehouse 被重建/篡改」同样会得到新的 snapshot id。warehouse.duckdb 本身不入
+    快照（体积大且可由 bronze 重建，清单已覆盖其内容）。
     """
-    files = [paths.BARS, paths.ADJ, paths.SYMBOLS, paths.IDX]
-    if paths.FETCHED.exists():
-        files.extend(sorted(paths.FETCHED.glob("*.parquet")))
-    if MANIFEST.exists():
-        files.append(MANIFEST)
-    return hash_files(files)
+    return hash_files(_snapshot_inputs())
