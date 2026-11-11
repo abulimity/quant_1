@@ -78,11 +78,37 @@ def compare(ts_close: pd.Series, yh_close: pd.Series) -> dict:
 
 
 def load_yahoo_close(ticker: str, bars_path: Path) -> pd.Series:
-    """从 yahoo bronze 取原始 `close`（不是复权价），索引是交易日。"""
+    """从 yahoo bronze 取后复权收盘价，索引是交易日。
+
+    两处必须与 tushare 那边对齐：
+    - tushare 用的是后复权价，所以这里要乘 `adj_factor` 再除以自身末日因子，
+      直接用原始价会在除息日假报差异（2800.HK 实测最大 3.36%）。
+    - 成交量 0 且四价相等的行是停牌占位，不是行情，参与日收益会把相关性压低。
+    """
     bars = pd.read_parquet(bars_path)
-    sel = bars[bars["ticker"] == ticker]
+    sel = bars[bars["ticker"] == ticker].copy()
+    if sel.empty:
+        return pd.Series(dtype="float64")
+
+    ohlc = ("open", "high", "low", "close")
+    if all(c in sel.columns for c in ohlc):
+        live = ~(
+            (pd.to_numeric(sel["volume"], errors="coerce").fillna(0.0) == 0)
+            & (sel["open"] == sel["high"])
+            & (sel["high"] == sel["low"])
+            & (sel["low"] == sel["close"])
+        )
+        sel = sel[live]
+
+    close = pd.to_numeric(sel["close"], errors="coerce")
+    if "adj_factor" in sel.columns:
+        factor = pd.to_numeric(sel["adj_factor"], errors="coerce").fillna(1.0)
+        last = float(factor.iloc[-1]) if len(factor) else 1.0
+        if last > 0:
+            close = close * factor / last
+
     return pd.Series(
-        sel["close"].to_numpy(),
+        close.to_numpy(),
         index=pd.DatetimeIndex(pd.to_datetime(sel["ts"])),
         name=ticker,
     ).sort_index()

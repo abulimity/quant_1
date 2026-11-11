@@ -175,12 +175,12 @@ class YahooProvider:
 
         for ticker in tickers:
             raw = None
-            last_err: BaseException | None = None
+            last_err: Exception | None = None
             for attempt in range(MAX_ATTEMPTS):
                 try:
                     raw = _fetch_raw(ticker, start, end)
                     last_err = None
-                except BaseException as err:  # noqa: BLE001 - 逐标的降级
+                except Exception as err:  # noqa: BLE001 - 逐标的降级，不吞 Ctrl-C
                     last_err = err
                     raw = None
                     if not _is_transient(err):
@@ -190,14 +190,21 @@ class YahooProvider:
                 if attempt + 1 < MAX_ATTEMPTS:
                     time.sleep(1.5 * 2 ** attempt + _JITTER)
 
-            if raw is not None and len(raw) > 0:
+            if raw is None or len(raw) == 0:
+                if last_err is not None:
+                    errors[ticker] = f"{type(last_err).__name__}: {last_err}"
+                    log.warning("yahoo fetch failed for %s: %s", ticker, errors[ticker])
+                else:
+                    empty.append(ticker)
+                    log.warning("yahoo returned no rows for %s (retries exhausted)", ticker)
+                continue
+
+            # 单只转契约失败只降级这一只，不能让一批抓数为它整体作废
+            try:
                 frames.append(bars_from_raw(ticker, raw, self.volume_unit))
-            elif last_err is not None:
-                errors[ticker] = f"{type(last_err).__name__}: {last_err}"
-                log.warning("yahoo fetch failed for %s: %s", ticker, errors[ticker])
-            else:
-                empty.append(ticker)
-                log.warning("yahoo returned no rows for %s (retries exhausted)", ticker)
+            except ValueError as err:
+                errors[ticker] = f"contract: {err}"
+                log.warning("yahoo contract rejected %s: %s", ticker, err)
 
         if not frames:
             if tickers and len(errors) == len(tickers):

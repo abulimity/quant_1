@@ -56,9 +56,23 @@ def available() -> tuple[str, ...]:
     return tuple(_REGISTRY)
 
 
-def load_builtin() -> tuple[str, ...]:
-    """导入内置 provider 模块触发注册。幂等：重复调用只返回当前名字元组。"""
-    from etf_rotation.data.providers import tushare as _tushare  # noqa: F401
-    from etf_rotation.data.providers import yahoo as _yahoo  # noqa: F401
+_BUILTIN_MODULES: tuple[str, ...] = ("tushare", "yahoo")
 
+
+def load_builtin() -> tuple[str, ...]:
+    """导入内置 provider 模块触发注册。幂等：重复调用只返回当前名字元组。
+
+    某个源的依赖没装（例如只做 tushare 建库的环境没有 yfinance）时只告警跳过，
+    不让整个数据层不可用：仓库里唯一写 warehouse 的入口是 curate_data.py，
+    它不该因为一个补充源缺依赖就跑不起来。
+    """
+    import importlib
+    import logging
+
+    for name in _BUILTIN_MODULES:
+        try:
+            importlib.import_module(f"etf_rotation.data.providers.{name}")
+        except ImportError as err:
+            logging.getLogger(__name__).warning(
+                "provider %s unavailable, skipped: %s", name, err)
     return available()

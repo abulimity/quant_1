@@ -62,9 +62,13 @@ def _existing_symbols(con) -> pd.DataFrame | None:
 def _adjusted_close_from_contract(bars: pd.DataFrame) -> pd.DataFrame:
     """后复权收盘价：close × adj_factor / adj_factor_first。
 
-    与改前逐值一致的口径：复权因子按标的分块、按时间升序 `bfill`（停牌日取时间上
-    下一有效因子），基准取该标的**最早一期**的因子。原始 bronze 是倒序落盘的，
-    旧实现的「全局 ffill + last」等价于这里的「分组 bfill + first」，已实测零差异。
+    口径：复权因子按标的分块、按时间升序 `bfill`（停牌日取时间上下一有效因子），
+    基准取该标的**最早一期**的因子。分块 + 升序是本实现的正确性来源，不依赖
+    bronze 的落盘顺序。
+
+    注意：现有 bronze 恰好是倒序落盘，旧实现的「全表 ffill + 末值基准」在这份数据上
+    与这里逐值相等（实测 2724037 行零差异）。但那是写入顺序的巧合，重新抓数（升序
+    落盘）后两者会分叉，所以不要把「零差异」当成跨数据集的保证。
     """
     work = bars.sort_values(["ticker", "ts"]).copy()
     work["adj_factor"] = (
@@ -151,22 +155,44 @@ def main(snapshot_id: str = SNAPSHOT_ID) -> None:
         # 本期只写 A 股一份日历，跨市场日历会让 trading_days 返回重复日期
         cal = curate.build_calendar_from_bars(bars, "CN", feeding[0].name)
 
-        con.execute("ALTER TABLE symbols ADD COLUMN IF NOT EXISTS volume_unit VARCHAR")
-        con.register("sym_out", sym_out)
-        con.register("bars_out", bars_out)
-        con.register("close_out", close_out)
-        con.register("cal", cal)
-        con.execute(
-            "INSERT OR REPLACE INTO symbols "
-            "(symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit) "
-            "SELECT symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit "
-            "FROM sym_out"
-        )
-        con.execute("DELETE FROM bars_daily WHERE snapshot_id = ?", [snapshot_id])
-        con.execute("DELETE FROM close_adj WHERE snapshot_id = ?", [snapshot_id])
-        con.execute("INSERT INTO bars_daily SELECT * FROM bars_out")
-        con.execute("INSERT INTO close_adj SELECT * FROM close_out")
-        con.execute("INSERT OR REPLACE INTO trading_calendar SELECT * FROM cal")
+        con.execute("BEGIN TRANSACTION")
+        try:
+            con.execute("ALTER TABLE symbols ADD COLUMN IF NOT EXISTS volume_unit VARCHAR")
+            con.register("sym_out", sym_out)
+            con.register("bars_out", bars_out)
+            con.register("close_out", close_out)
+            con.register("cal", cal)
+            # 先删后插必须整体成事或整体不成事：中途撞主键不能让旧行已经删掉
+            con.execute(
+                "INSERT OR REPLACE INTO symbols "
+                "(symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit) "
+                "SELECT symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit "
+                "FROM sym_out"
+            )
+            con.execute("DELETE FROM bars_daily WHERE snapshot_id = ?", [snapshot_id])
+            con.execute("DELETE FROM close_adj WHERE snapshot_id = ?", [snapshot_id])
+            con.execute(
+                "INSERT INTO bars_daily "
+                "(symbol_id, ts, open, high, low, close, volume, currency, close_utc, "
+                "available_utc, source, downloaded_at, snapshot_id, amount) "
+                "SELECT symbol_id, ts, open, high, low, close, volume, currency, close_utc, "
+                "available_utc, source, downloaded_at, snapshot_id, amount FROM bars_out"
+            )
+            con.execute(
+                "INSERT INTO close_adj "
+                "(symbol_id, ts, close_adj, adj_factor, method, available_utc, source, snapshot_id) "
+                "SELECT symbol_id, ts, close_adj, adj_factor, method, available_utc, source, "
+                "snapshot_id FROM close_out"
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO trading_calendar "
+                "(exchange, ts, is_open, session_close_utc, source) "
+                "SELECT exchange, ts, is_open, session_close_utc, source FROM cal"
+            )
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        con.execute("COMMIT")
         # 写库结束后固化指纹清单：之后 verify_warehouse 用它判断库有没有被换过
         manifest = snapshot.write_warehouse_manifest(con)
     finally:

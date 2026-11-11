@@ -67,11 +67,17 @@ def validate_bars(df: pd.DataFrame) -> pd.DataFrame:
     # 缺列时后续逐列检查会 KeyError，先把能查的都查完再抛
     if not missing:
         ts = df["ts"]
-        if not isinstance(ts.dtype, pd.DatetimeTZDtype):
-            if not pd.api.types.is_datetime64_any_dtype(ts):
-                problems.append("ts is not datetime64")
-        if isinstance(ts.dtype, pd.DatetimeTZDtype) or getattr(ts.dt, "tz", None) is not None:
+        if isinstance(ts.dtype, pd.DatetimeTZDtype):
             problems.append("ts must be tz-naive")
+        elif not pd.api.types.is_datetime64_any_dtype(ts):
+            problems.append(f"ts is not datetime64 (dtype={ts.dtype})")
+        else:
+            bad_ts = int(ts.isna().sum())
+            if bad_ts:
+                problems.append(f"ts must not be NaT: {bad_ts} rows")
+            intraday = int((ts != ts.dt.normalize()).sum())
+            if intraday:
+                problems.append(f"ts must be a date without intraday time: {intraday} rows")
 
         dup = int(df.duplicated(["ticker", "ts"]).sum())
         if dup:

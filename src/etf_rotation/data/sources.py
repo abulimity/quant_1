@@ -58,8 +58,16 @@ def source(name: str) -> SourceSpec:
     raise KeyError(f"unknown source: {name!r}")
 
 
-def _files(specs: tuple[SourceSpec, ...] | list[SourceSpec]) -> list[Path]:
-    """收集给定源里实际存在的文件，按路径去重并按 as_posix() 排序。"""
+def _files(
+    specs: tuple[SourceSpec, ...] | list[SourceSpec], *, only_existing: bool,
+) -> list[Path]:
+    """收集给定源声明的文件，按路径去重并按 as_posix() 排序。
+
+    `only_existing=True` 用于「有哪些 bronze 可用」（bronze_files）；
+    `False` 用于「快照必须覆盖什么」（warehouse_inputs）：声明了就要进快照，
+    缺失的文件留给 hash 阶段抛 FileNotFoundError，不能在这里被悄悄剔掉，
+    否则换错数据目录也会得到一个格式合法、可复现性为零的快照 id。
+    """
     seen: dict[str, Path] = {}
     for spec in specs:
         candidates: list[Path] = [spec.bars, spec.symbols]
@@ -67,16 +75,23 @@ def _files(specs: tuple[SourceSpec, ...] | list[SourceSpec]) -> list[Path]:
             candidates.append(spec.calendar)
         candidates.extend(spec.extra)
         for path in candidates:
-            if path is not None and Path(path).exists():
-                seen.setdefault(Path(path).as_posix(), Path(path))
+            if path is None:
+                continue
+            if only_existing and not Path(path).exists():
+                continue
+            seen.setdefault(Path(path).as_posix(), Path(path))
     return [seen[k] for k in sorted(seen)]
 
 
 def bronze_files() -> list[Path]:
     """所有源的 bronze 文件（只含实际存在的）。"""
-    return _files(all_sources())
+    return _files(all_sources(), only_existing=True)
 
 
 def warehouse_inputs() -> list[Path]:
-    """进 warehouse 的源的文件，`data_snapshot_id` 只枚举这些。"""
-    return _files([s for s in all_sources() if s.feeds_warehouse])
+    """进 warehouse 的源声明的全部文件，`data_snapshot_id` 只枚举这些。
+
+    缺失的文件也留在这里：快照要对「数据不在」硬失败，而不是算出一个新 id。
+    """
+    return _files(
+        [s for s in all_sources() if s.feeds_warehouse], only_existing=False)

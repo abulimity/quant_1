@@ -218,8 +218,8 @@ def adjusted_close(bars: pd.DataFrame, adj: pd.DataFrame) -> pd.DataFrame:
     停牌日的复权因子沿用上一有效值（ffill），再兜底为 1.0（视为未复权）。
     """
     m = bars.merge(adj, on=["symbol_id", "ts"], how="left")
-    # 停牌日沿用上一有效复权因子；完全缺失则按 1.0（不调整）处理
-    m["adj_factor"] = m["adj_factor"].ffill().fillna(1.0)
+    # 停牌日沿用上一有效复权因子：必须按标的分组，否则一只标的的因子会串到另一只
+    m["adj_factor"] = m.groupby("symbol_id", sort=False)["adj_factor"].ffill().fillna(1.0)
     # 每个标的最后一期的复权因子（后复权基准）
     last = m.groupby("symbol_id")["adj_factor"].transform("last")
     # close_adj = close × adj_factor / adj_factor_last

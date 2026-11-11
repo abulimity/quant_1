@@ -8,7 +8,8 @@
 - 新增 yahoo provider（港美 ETF，`share` 单位，`Adj Close / Close` 比例因子）。抓数走 `Ticker.history` 并自己退避，不用 `yf.download`（它会吞掉 `YFRateLimitError`）。
 - `curate` 支持多源：`amount_from_volume`、`merge_sources`、`assign_symbol_ids`、`calendar_for_exchange`、`load_contract`。写库时 `currency` / `exchange` / `calendar` 取真值，`symbols` 新增 `volume_unit` 列，`symbol_id` 就地保留。
 - 重建 warehouse 后 `bars_daily` / `close_adj` / `symbols` 三表指纹与改前逐值一致（2724037 行，2861 标的），`data_snapshot_id` 仍为 `cbcc8bf8953b`。
-- 新增 `scripts/fetch_yahoo.py`（只写 bronze，原子替换）与 `scripts/crosscheck_sources.py`（双源日收益对照）。实测 513100.SH 对 513100.SS 日收益相关 0.9939，518880.SH 对 518880.SS 为 0.9999。
+- 新增 `scripts/fetch_yahoo.py`（只写 bronze，原子替换）与 `scripts/crosscheck_sources.py`（双源日收益对照，两边都复权、剔除停牌占位 bar）。实测 513100.SH 对 513100.SS 日收益相关 0.99988、最大日差 0.76%，518880.SH 对 518880.SS 为 0.99999、0.09%。
+- 落地加固：进主表的源缺文件时快照硬失败（不再静默算出一个新 id）；`curate_data.py` 写库整体事务化；契约拒绝 `NaT` 与带时分秒的 `ts`；单个 ticker 的契约错误只降级该只；`load_builtin()` 跳过缺依赖的源；`curate.adjusted_close` 的因子按标的分组。
 - 文档：新增 `docs/数据源接入.md`，`docs/assumptions.md` 加 H11。
 
 ## Unreleased · fix: 审计整改（证据链 / 派生镜像 / 计划尾巴）

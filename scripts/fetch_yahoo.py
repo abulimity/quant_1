@@ -66,9 +66,15 @@ def main(argv: list[str] | None = None) -> int:
         print("no tickers given")
         return 1
 
-    out_dir = Path(args.out) if args.out else paths.YAHOO_BARS.parent
-    bars_path = out_dir / "bars_daily.parquet"
-    symbols_path = out_dir / "symbols.parquet"
+    out_dir = Path(args.out) if args.out else None
+    if out_dir is not None:
+        bars_path = out_dir / "bars_daily.parquet"
+        symbols_path = out_dir / "symbols.parquet"
+    else:
+        # 未给 --out 时完全听 paths：这样 ETF_YAHOO_* 覆盖才真正生效
+        bars_path = paths.YAHOO_BARS
+        symbols_path = paths.YAHOO_SYMBOLS
+    out_dir = bars_path.parent
 
     provider = _provider()
     # 单次调用：provider 内部已逐标的降级（单只失败记日志后继续），
