@@ -31,6 +31,7 @@ reports/assumption_sensitivity.json
 reports/data_quality.json
 reports/exposure.json
 reports/oos_check.json
+reports/source_crosscheck.json
 reports/signals/
 reports/derived/
 reports/latest.json
