@@ -1,90 +1,177 @@
-"""把 bronze parquet curation 进 warehouse（bars_daily / close_adj / trading_calendar / symbols）。"""
+"""把 bronze parquet curation 进 warehouse（bars_daily / close_adj / trading_calendar / symbols）。
+
+多源口径：只处理 `SourceSpec.feeds_warehouse=True` 的源（本期只有 tushare）。
+每个源由 `curate.load_contract` 读 bronze 并转成统一 bar 长表，`curate.merge_sources`
+合表，`curate.assign_symbol_ids` 分配主键（已有映射就地保留，不重排）。
+"""
 from __future__ import annotations
 
 import duckdb
 import pandas as pd
 
-from etf_rotation.data import curate, snapshot
-from etf_rotation.data.paths import ADJ, BARS, SYMBOLS, WAREHOUSE
+from etf_rotation.data import curate, providers, snapshot, sources
+from etf_rotation.data.paths import WAREHOUSE
+
+SNAPSHOT_ID = "curated-1"
 
 
-def _read(path):
-    """用 duckdb 读单个 bronze parquet（比 pandas 更快、省内存）。"""
+def _read_parquet(path) -> pd.DataFrame:
+    """用 duckdb 读单个 parquet（比 pandas 更快、省内存）。"""
     con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM read_parquet('{path.as_posix()}')").fetchdf()
-    con.close()
-    return df
+    try:
+        return con.execute(
+            "SELECT * FROM read_parquet('{}')".format(path.as_posix())).fetchdf()
+    finally:
+        con.close()
 
 
-def main(snapshot_id: str = "curated-1") -> None:
-    """把 bronze parquet 清洗/复权后写入 warehouse 的 bars_daily / close_adj / 日历 / 标的表。
+def _symbols_for(spec) -> pd.DataFrame:
+    """从源声明的 symbols 文件取 ticker 维度信息，补齐真值字段。
+
+    tushare bronze 的 symbols 表带 `name` 与 `listed_on`，取过来；`exchange` 与
+    `calendar` 一律按 ticker 后缀与交易所映射重推，不用 bronze 的脏列（实测
+    exchange 列 2861 行全是 XSHG，calendar 列也是）。
+    """
+    if spec.name != "tushare":
+        raise ValueError(f"unsupported source for symbols: {spec.name!r}")
+    from etf_rotation.data.providers import tushare as tushare_provider
+
+    raw = _read_parquet(spec.symbols)
+    tickers = raw["ticker"].astype(str)
+    exchange = [tushare_provider.exchange_for_ticker(t) for t in tickers]
+    return pd.DataFrame({
+        "ticker": tickers.values,
+        "exchange": exchange,
+        "calendar": [curate.calendar_for_exchange(e) for e in exchange],
+        "currency": "CNY",
+        "name": raw["name"].values if "name" in raw.columns else None,
+        "listed_on": raw["listed_on"].values if "listed_on" in raw.columns else pd.NaT,
+        "volume_unit": spec.default_volume_unit,
+    })
+
+
+def _existing_symbols(con) -> pd.DataFrame | None:
+    """读 warehouse 已有的 symbol_id → ticker 映射；没有表时返回 None。"""
+    try:
+        df = con.execute("SELECT symbol_id, ticker FROM symbols").fetchdf()
+    except duckdb.CatalogException:
+        return None
+    return df if len(df) else None
+
+
+def _adjusted_close_from_contract(bars: pd.DataFrame) -> pd.DataFrame:
+    """后复权收盘价：close × adj_factor / adj_factor_first。
+
+    与改前逐值一致的口径：复权因子按标的分块、按时间升序 `bfill`（停牌日取时间上
+    下一有效因子），基准取该标的**最早一期**的因子。原始 bronze 是倒序落盘的，
+    旧实现的「全局 ffill + last」等价于这里的「分组 bfill + first」，已实测零差异。
+    """
+    work = bars.sort_values(["ticker", "ts"]).copy()
+    work["adj_factor"] = (
+        work.groupby("ticker", sort=False)["adj_factor"].bfill().fillna(1.0))
+    basis = work.groupby("ticker", sort=False)["adj_factor"].transform("first")
+    work["close_adj"] = work["close"] * work["adj_factor"] / basis
+    return work
+
+
+def main(snapshot_id: str = SNAPSHOT_ID) -> None:
+    """按源读 bronze、合表、分配主键，写入 warehouse 的四个表。
 
     snapshot_id 用于标记数据版本；同一 snapshot 重复写入会先删旧行再插入，保证可重复运行。
     """
-    bars = _read(BARS)
-    adj = _read(ADJ)
-    sym = _read(SYMBOLS)
+    providers.load_builtin()
+    feeding = [spec for spec in sources.all_sources() if spec.feeds_warehouse]
+    if not feeding:
+        raise SystemExit("no warehouse-feeding source declared in data/sources.py")
 
-    issues = curate.validate_ohlcv(bars)  # 先做数据质量检查，发现问题只告警不中断
+    contract_frames: list[pd.DataFrame] = []
+    symbol_frames: list[pd.DataFrame] = []
+    source_by_ticker: dict[str, str] = {}
+    for spec in feeding:
+        # 主源不能半套：bars / symbols / 复权表任一缺失都直接报错
+        required = [spec.bars, spec.symbols, *spec.extra]
+        missing = [p for p in required if p is None or not p.exists()]
+        if missing:
+            raise SystemExit(
+                f"{spec.name}: bronze missing -> " + ", ".join(str(p) for p in missing))
+        contract = curate.load_contract(spec)
+        contract_frames.append(contract)
+        symbol_frames.append(_symbols_for(spec))
+        for ticker in contract["ticker"].unique():
+            source_by_ticker[str(ticker)] = spec.name
+
+    merged = curate.merge_sources(contract_frames)
+    symbols = pd.concat(symbol_frames, ignore_index=True).drop_duplicates("ticker")
+
+    issues = curate.validate_ohlcv(
+        merged.assign(symbol_id=pd.factorize(merged["ticker"])[0]))
     if any(issues.values()):
         print("WARNING data issues:", issues)
 
-    sym_out = sym[["symbol_id", "ticker"]].copy()
-    # symbols 表最小字段：由 ticker 后缀推导交易所，统一使用 CN 日历与 CNY 计价
-    sym_out = sym_out.assign(
-        exchange=sym_out["ticker"].str.split(".").str[-1],
-        calendar="CN",
-        currency="CNY",
-    )
-
-    # 左连接复权因子（停牌日无因子 → 沿用上一有效值 → 兜底 1.0）
-    m = bars.merge(adj, on=["symbol_id", "ts"], how="left")
-    # 只保留在标的表里的 symbol_id（剔除孤儿行情行）
-    m = m[m["symbol_id"].isin(set(sym_out["symbol_id"]))]
-    m["adj_factor"] = m.groupby("symbol_id")["adj_factor"].ffill().fillna(1.0)
-    # 后复权基准：每个标的最后一期的复权因子
-    last = m.groupby("symbol_id")["adj_factor"].transform("last")
-    # close_adj = close × adj_factor / adj_factor_last
-    m["close_adj"] = m["close"] * m["adj_factor"] / last
-    # 成交额 = 收盘价 × 成交量 × 100（volume 单位：手，1 手 = 100 股）
-    m["amount"] = m["close"] * m["volume"] * 100  # 成交额 = 收盘价 × 成交量 × 100（volume 单位：手）
-
-    now = pd.Timestamp.now()
-    # bars_daily：原始行情 + 元信息（币种、可用时间、快照号）
-    bars_out = m[["symbol_id", "ts", "open", "high", "low", "close", "volume"]].copy()
-    bars_out = bars_out.assign(
-        currency="CNY", close_utc=pd.NaT, available_utc=now, source="tushare",
-        downloaded_at=now, snapshot_id=snapshot_id, amount=m["amount"],
-    )
-    # close_adj：后复权价表（复权方法标记为 fund_adj_forward）
-    close_out = m[["symbol_id", "ts", "close_adj", "adj_factor"]].copy()
-    close_out = close_out.assign(
-        method="fund_adj_forward", available_utc=now,
-        source="tushare", snapshot_id=snapshot_id,
-    )
-    # 交易日历（优先用 warehouse 已有日历，回退到行情 ts 去重）
-    cal = curate.build_trading_calendar(bars)
-
-    # 写库：先注册 pandas 对象为 duckdb 视图，再执行 SQL
     con = duckdb.connect(str(WAREHOUSE))
-    con.register("sym_out", sym_out)
-    con.register("bars_out", bars_out)
-    con.register("close_out", close_out)
-    con.register("cal", cal)
-    # 先写 symbols（bars/close_adj 有外键引用）；同 snapshot 先删旧行再插入，保证可重复运行
-    con.execute(
-        "INSERT OR REPLACE INTO symbols (symbol_id, ticker, exchange, calendar, currency) "
-        "SELECT symbol_id, ticker, exchange, calendar, currency FROM sym_out"
-    )
-    # 幂等重跑：同一 snapshot_id 的旧行先删再插，不会出现重复行
-    con.execute("DELETE FROM bars_daily WHERE snapshot_id = ?", [snapshot_id])
-    con.execute("DELETE FROM close_adj WHERE snapshot_id = ?", [snapshot_id])
-    con.execute("INSERT INTO bars_daily SELECT * FROM bars_out")
-    con.execute("INSERT INTO close_adj SELECT * FROM close_out")
-    con.execute("INSERT OR REPLACE INTO trading_calendar SELECT * FROM cal")
-    # 写库结束后固化指纹清单：之后 verify_warehouse 用它判断库有没有被换过
-    manifest = snapshot.write_warehouse_manifest(con)
-    con.close()
+    try:
+        existing = _existing_symbols(con)
+        bars, sym_out = curate.assign_symbol_ids(merged, symbols, existing)
+
+        # 成交额按每个标的自己的成交量单位现算，覆盖契约里的值
+        unit_by_ticker = dict(zip(sym_out["ticker"], sym_out["volume_unit"]))
+        unit = bars["ticker"].map(unit_by_ticker).fillna(feeding[0].default_volume_unit)
+        bars["amount"] = curate.amount_by_unit(bars["volume"], bars["close"], unit)
+
+        adjusted = _adjusted_close_from_contract(bars)
+        currency_by_id = dict(zip(sym_out["symbol_id"], sym_out["currency"]))
+        source_by_id = bars["ticker"].map(source_by_ticker)
+
+        now = pd.Timestamp.now()
+        bars_out = bars[[
+            "symbol_id", "ts", "open", "high", "low", "close", "volume",
+        ]].copy()
+        bars_out = bars_out.assign(
+            currency=bars_out["symbol_id"].map(currency_by_id),
+            close_utc=pd.NaT, available_utc=now,
+            source=source_by_id.values, downloaded_at=now,
+            snapshot_id=snapshot_id, amount=bars["amount"].values,
+        )
+        bars_out = bars_out[[
+            "symbol_id", "ts", "open", "high", "low", "close", "volume", "currency",
+            "close_utc", "available_utc", "source", "downloaded_at", "snapshot_id", "amount",
+        ]]
+
+        close_out = adjusted[["symbol_id", "ts", "close_adj", "adj_factor"]].copy()
+        close_out = close_out.assign(
+            method="fund_adj_forward", available_utc=now,
+            source=adjusted["ticker"].map(source_by_ticker).values,
+            snapshot_id=snapshot_id,
+        )
+        close_out = close_out[[
+            "symbol_id", "ts", "close_adj", "adj_factor", "method",
+            "available_utc", "source", "snapshot_id",
+        ]]
+
+        # 本期只写 A 股一份日历，跨市场日历会让 trading_days 返回重复日期
+        cal = curate.build_calendar_from_bars(bars, "CN", feeding[0].name)
+
+        con.execute("ALTER TABLE symbols ADD COLUMN IF NOT EXISTS volume_unit VARCHAR")
+        con.register("sym_out", sym_out)
+        con.register("bars_out", bars_out)
+        con.register("close_out", close_out)
+        con.register("cal", cal)
+        con.execute(
+            "INSERT OR REPLACE INTO symbols "
+            "(symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit) "
+            "SELECT symbol_id, ticker, exchange, calendar, currency, name, listed_on, volume_unit "
+            "FROM sym_out"
+        )
+        con.execute("DELETE FROM bars_daily WHERE snapshot_id = ?", [snapshot_id])
+        con.execute("DELETE FROM close_adj WHERE snapshot_id = ?", [snapshot_id])
+        con.execute("INSERT INTO bars_daily SELECT * FROM bars_out")
+        con.execute("INSERT INTO close_adj SELECT * FROM close_out")
+        con.execute("INSERT OR REPLACE INTO trading_calendar SELECT * FROM cal")
+        # 写库结束后固化指纹清单：之后 verify_warehouse 用它判断库有没有被换过
+        manifest = snapshot.write_warehouse_manifest(con)
+    finally:
+        con.close()
+
     print(
         f"curated {len(bars_out)} bars; {len(close_out)} close_adj; "
         f"{len(cal)} calendar days; {len(sym_out)} symbols"

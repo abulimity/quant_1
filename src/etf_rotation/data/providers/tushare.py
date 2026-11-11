@@ -159,7 +159,18 @@ def to_contract(
             bars = bars.merge(adj, on=["ticker", "ts"], how="left")
     if "adj_factor" not in bars.columns:
         bars["adj_factor"] = 1.0
-    bars["adj_factor"] = pd.to_numeric(bars["adj_factor"], errors="coerce").fillna(1.0)
+    bars["adj_factor"] = pd.to_numeric(bars["adj_factor"], errors="coerce")
+
+    # 停牌日（源里没有当日因子）沿用时间上更早交易日的因子：按标的、按 ts 升序 bfill。
+    # 标的上市首日仍缺时兜底 1.0（视为未复权）。契约不允许 NaN，补齐必须在这里完成，
+    # 上游 curate 才能拿到完整的比例因子。
+    ordered = bars.sort_values(["ticker", "ts"])
+    bars = ordered.assign(
+        adj_factor=ordered.groupby("ticker", sort=False)["adj_factor"]
+        .bfill()
+        .fillna(1.0)
+        .astype(float)
+    )
 
     if "currency" in sym.columns:
         bars["currency"] = bars["ticker"].map(dict(zip(sym["ticker"], sym["currency"])))
