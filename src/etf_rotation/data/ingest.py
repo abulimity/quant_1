@@ -1,6 +1,8 @@
 """tushare 数据拉取：指数日线 + ETF fund_basic（带重试）。
 
 只负责「取数」，不做任何清洗与复权（那是 data/curate.py 的职责）。
+请求细节在 `data/providers/tushare.py`（provider 层），本模块保留原有公开签名与
+重试节奏，避免两处各写一份请求逻辑。
 所有接口都只接受 token 参数，不在模块内读环境变量——token 由 config.load_token
 从 .env 注入，模块内不打印、不落盘（.env 的 token 不得出现在日志里）。
 """
@@ -10,6 +12,8 @@ import time
 
 import pandas as pd
 import tushare as ts
+
+from etf_rotation.data.providers import tushare as tushare_provider
 
 
 def _pro(token: str):
@@ -28,16 +32,7 @@ def fetch_index_daily(token: str, ts_code: str, start: str, end: str) -> pd.Data
     last_err = None
     for _ in range(3):
         try:
-            df = pro.index_daily(
-                ts_code=ts_code,
-                start_date=start.replace("-", ""),
-                end_date=end.replace("-", ""),
-            )
-            if df is None or df.empty:
-                return pd.DataFrame(columns=["ts_code", "ts", "close"])
-            df = df.sort_values("trade_date")
-            df["ts"] = pd.to_datetime(df["trade_date"], format="%Y%m%d")
-            return df[["ts_code", "ts", "close"]]
+            return tushare_provider.request_index_daily(pro, ts_code, start, end)
         except Exception as e:  # noqa: BLE001
             last_err = e
             time.sleep(1.5)
@@ -51,9 +46,4 @@ def fetch_fund_basic(token: str) -> pd.DataFrame:
     list_date 转为 datetime（errors="coerce"：脏日期置 NaT 而不中断拉取）。
     """
     pro = _pro(token)
-    fields = "ts_code,name,fund_type,invest_type,list_date,delist_date"
-    df = pro.fund_basic(market="E", fields=fields)
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["ts_code", "name", "fund_type", "invest_type", "list_date", "delist_date"])
-    df["list_date"] = pd.to_datetime(df["list_date"], format="%Y%m%d", errors="coerce")
-    return df
+    return tushare_provider.request_fund_basic(pro)
