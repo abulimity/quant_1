@@ -7,10 +7,11 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import duckdb
 import pandas as pd
 
-from etf_rotation.data import sources
 from etf_rotation.data.providers.base import BAR_COLUMNS
 
 # 交易所到交易日历代码。本期只写 A 股一份日历，港美留到后续计划。
@@ -127,6 +128,63 @@ def build_calendar_from_bars(
     }).reset_index(drop=True)
 
 
+def load_actions(spec) -> pd.DataFrame:
+    """读 bronze 的企业行为表并转成可写形态。
+
+    bronze 列：`symbol_id / ex_date / kind / ratio / cash / pay_date /
+    available_utc / source / snapshot_id`。这里做五件事：把 bronze 的 `symbol_id`
+    还原成 `ticker`（与 `_load_tushare_contract` 同一做法，provider 层不碰主键）、
+    丢掉旧 `snapshot_id`、`kind` 只留表 CHECK 允许的取值、日期列统一类型。
+
+    `available_utc` 保留 bronze 的原值（不是 curate 运行时刻）：它是「这条公告
+    什么时候公开」的时点信息，改写成今天会让 point-in-time 过滤失效。
+    """
+    empty = pd.DataFrame(columns=[
+        "ticker", "ex_date", "kind", "ratio", "cash", "pay_date",
+        "available_utc", "source"])
+    if spec.actions is None or not Path(spec.actions).exists():
+        return empty
+
+    raw = _read_parquet(spec.actions)
+    if raw.empty:
+        return empty
+
+    # 用 bronze 的 symbols 把主键换成 ticker：下游按 ticker 映射到本次分配的号
+    sym = _read_parquet(spec.symbols)
+    ticker_by_id = dict(zip(sym["symbol_id"], sym["ticker"]))
+
+    out = raw.copy()
+    out["ticker"] = out["symbol_id"].map(ticker_by_id)
+    out = out.dropna(subset=["ticker"])
+    out["kind"] = out["kind"].astype(str).str.lower()
+    out = out[out["kind"].isin(("dividend", "split"))]
+    # 表上有 CHECK：split 必须有 ratio，dividend 必须有 cash
+    out = out[~((out["kind"] == "split") & out["ratio"].isna())]
+    out = out[~((out["kind"] == "dividend") & out["cash"].isna())]
+    out["ex_date"] = pd.to_datetime(out["ex_date"], errors="coerce").dt.date
+    out["pay_date"] = pd.to_datetime(out["pay_date"], errors="coerce").dt.date
+    out["available_utc"] = pd.to_datetime(out["available_utc"], errors="coerce")
+    out = out.dropna(subset=["ex_date", "available_utc"])
+    out = out.drop(columns=["symbol_id", "snapshot_id"], errors="ignore")
+    return out.reset_index(drop=True)
+
+
+def assign_action_symbol_ids(
+    actions: pd.DataFrame, symbols: pd.DataFrame,
+) -> pd.DataFrame:
+    """把 actions 的 `ticker` 映射成 curate 本次分配的 `symbol_id`。
+
+    映射不到的行必须丢弃：`corporate_actions` 有外键指向 `symbols`，
+    留着孤儿行会让整笔写入回滚。
+    """
+    if actions.empty:
+        return actions
+    id_by_ticker = dict(zip(symbols["ticker"], symbols["symbol_id"]))
+    mapped = actions["ticker"].map(id_by_ticker)
+    out = actions.assign(symbol_id=mapped)
+    return out.dropna(subset=["symbol_id"]).astype({"symbol_id": "int64"})
+
+
 def _read_parquet(path) -> pd.DataFrame:
     con = duckdb.connect()
     try:
@@ -209,21 +267,29 @@ def validate_ohlcv(bars: pd.DataFrame) -> dict:
 
 
 def adjusted_close(bars: pd.DataFrame, adj: pd.DataFrame) -> pd.DataFrame:
-    """后复权收盘价 = close × adj_factor / 末日 adj_factor（以各标的最近一期为基准）。
+    """后复权收盘价 = close × adj_factor / 该标的**最早一期** adj_factor。
 
-    公式：close_adj = close × adj_factor / adj_factor_last
+    公式：close_adj = close × adj_factor / adj_factor_first
       —— adj_factor 为 tushare 的累计复权因子（分红送股后跳变）；
-         除以该标的「最后一期」的因子，等价于把整条序列以最新一期为基准向前回溯调整，
+         除以该标的「最早一期」的因子，等价于把整条序列以首期为基准向后调整，
          得到后复权序列（与研报 Wind 后复权口径的差异见 H9 假设）。
+
+    与 `scripts/curate_data.py::_adjusted_close_from_contract` 同一个口径。改前这里
+    写的是 `transform("last")`（除以最晚一期因子，实为前复权），与落地脚本相反，
+    两处并存会让复权口径分叉。现统一为后复权。
+
     停牌日的复权因子沿用上一有效值（ffill），再兜底为 1.0（视为未复权）。
     """
     m = bars.merge(adj, on=["symbol_id", "ts"], how="left")
     # 停牌日沿用上一有效复权因子：必须按标的分组，否则一只标的的因子会串到另一只
     m["adj_factor"] = m.groupby("symbol_id", sort=False)["adj_factor"].ffill().fillna(1.0)
-    # 每个标的最后一期的复权因子（后复权基准）
-    last = m.groupby("symbol_id")["adj_factor"].transform("last")
-    # close_adj = close × adj_factor / adj_factor_last
-    m["close_adj"] = m["close"] * m["adj_factor"] / last
+    # 按时间升序后取每个标的**最早一期**的复权因子作为后复权基准。
+    # 必须先排序再取 first：bronze 是倒序落盘，按物理顺序取 first 会取到末日因子。
+    ordered = m.sort_values(["symbol_id", "ts"])
+    first = ordered.groupby("symbol_id", sort=False)["adj_factor"].transform("first")
+    basis = ordered.assign(_basis=first).sort_index()["_basis"]
+    # close_adj = close × adj_factor / adj_factor_first
+    m["close_adj"] = m["close"] * m["adj_factor"] / basis
     return m[["symbol_id", "ts", "close_adj"]]
 
 

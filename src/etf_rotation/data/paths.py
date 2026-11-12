@@ -22,7 +22,8 @@ def _p(name: str, default: Path) -> Path:
 
     覆盖方式（便于在不改代码的前提下指向别处的数据快照）：
         ETF_BARS_PARQUET / ETF_ADJ_PARQUET / ETF_SYMBOLS_PARQUET /
-        ETF_INDEX_PARQUET / ETF_FETCHED_DIR / ETF_WAREHOUSE_DUCKDB /
+        ETF_CORPORATE_ACTIONS_PARQUET / ETF_INDEX_PARQUET / ETF_FETCHED_DIR /
+        ETF_WAREHOUSE_DUCKDB /
         ETF_YAHOO_BARS_PARQUET / ETF_YAHOO_SYMBOLS_PARQUET / ETF_YAHOO_CALENDAR_PARQUET
     """
     v = os.environ.get(name)
@@ -35,6 +36,10 @@ BARS = _p("ETF_BARS_PARQUET", ROOT / "data/bronze/tushare/tushare-f4f7c81a15b577
 ADJ = _p("ETF_ADJ_PARQUET", ROOT / "data/bronze/tushare/tushare-f4f7c81a15b5779c/fund_adj.parquet")
 # 标的映射表（symbol_id → ticker、名称等）
 SYMBOLS = _p("ETF_SYMBOLS_PARQUET", ROOT / "data/bronze/tushare/tushare-f4f7c81a15b5779c/symbols.parquet")
+# 企业行为（分红送股）：curate 转写进 warehouse 的 corporate_actions 表
+CORPORATE_ACTIONS = _p(
+    "ETF_CORPORATE_ACTIONS_PARQUET",
+    ROOT / "data/bronze/tushare/tushare-f4f7c81a15b5779c/corporate_actions.parquet")
 # 指数日线全量表（含全部指数，用于取未单独拉取的指数）
 IDX = _p("ETF_INDEX_PARQUET", ROOT / "data/bronze/tushare/tushare_index-86318b52ea0fbe04/index_daily.parquet")
 # 补充拉取目录：单指数文件（000001.SH / 399006.SZ / 000300.SH / 932000.CSI / 000922.CSI）与 fund_basic
