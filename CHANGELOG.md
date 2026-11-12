@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased · fix: warehouse 可重建 + corporate_actions 接通 + symbols 补真值
+
+- 新增 `data/schema.py`：warehouse 五张表的 DDL 与幂等 `ensure_schema()`。改前 `curate_data.py` 假设表已存在，第一句 `ALTER TABLE symbols` 在空库上直接抛 `CatalogException`，而仓库里没有任何建表代码，删库或换机器后无法重建。`ensure_schema()` 全部用 `CREATE TABLE IF NOT EXISTS`，DDL 与既有库逐字一致（含外键、主键、CHECK），已有库上调用是空操作。`curate_data.py` 入口先调它。
+- `corporate_actions` 接通：bronze 里那 2174 行过去既不进 warehouse 也不进快照，表和通道都断着。现在 `curate.load_actions` 读 bronze，`curate.assign_action_symbol_ids` 按 ticker 重映射主键（bronze 与 warehouse 的 `symbol_id` 同号只是巧合），`curate_data.py` 在同一事务里先 `DELETE ... WHERE snapshot_id` 再插入。`available_utc` 保留 bronze 原值（公告公开时点），不改写为 curate 运行时刻。缺文件时跳过，不拖垮整次建库。
+- `corporate_actions` 只做留存，**不进 `data_snapshot_id`**：策略与回测都不读它，算进快照会平白换掉全部历史 run 身份。`SourceSpec` 新增 `actions` 字段并显式排除在 `warehouse_inputs()` 之外，`bronze_files()` 仍然收。`cbcc8bf8953b` 未变。
+- `symbols` 补真值字段：`_symbols_for()` 从 `fund_basic` 补 `name` / `invest_type` / `listed_on` / `delisted_on`，从 bronze 补 `lot_size`。改前 `symbols.name` 2861 行全 NULL（bronze 的 `symbols.parquet` 只有 9 列、没有 name），看板只能绕开 warehouse 直接读 fund_basic。现在 `name` / `slot_size` / `volume_unit` 2861 行全有值，`invest_type` 2518 行、`listed_on` 2726 行、`delisted_on` 625 行。缺 `fund_basic` 时退回 bronze 的 `listed_on`，名称留空。
+- 复权口径统一为后复权：`curate.adjusted_close()` 原来写 `transform("last")`（除以最晚因子，实为前复权），与 `curate_data.py` 落库用的 `adj_factor_first` 相反。改为按 `ts` 升序取最早一期因子，与落地脚本一致。该函数生产代码已无调用方，改动不影响任何数字。
+- 文档修正：`docs/数据源接入.md` 的复权公式改为 `adj_factor_first` 并补实测数值；`docs/代码审阅手册.md` §3.2 澄清 `pipeline._load_prices_from_bronze` 的 `transform("last")` 只是靠 bronze 倒序落盘才与后复权等价。
+- 重建后 `bars_daily` / `close_adj` / `symbols` 指纹与改前逐值一致，`data_snapshot_id` 仍为 `cbcc8bf8953b`，基准回测 45 个指标零差异。
+
 ## Unreleased · feat: 数据源 provider 抽象层（tushare + yahoo）
 
 - 新增 `data/providers/` 包：`Provider` 协议与固定 12 列 bar 长表契约，`validate_bars` 拒绝缺列/多列/带时区 `ts`/重复 `(ticker, ts)`/非正因子/负成交量。

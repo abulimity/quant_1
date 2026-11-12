@@ -30,6 +30,9 @@
   - 落盘路径可用 `ETF_YAHOO_BARS_PARQUET` / `ETF_YAHOO_SYMBOLS_PARQUET` / `ETF_YAHOO_CALENDAR_PARQUET` 覆盖；yahoo 不需要 token
 - 回测读 `warehouse.duckdb`，bronze 只供指数与基础信息。改 bronze 后必须重跑
   `scripts/curate_data.py`，否则回测仍用旧数据。多源结构与加源步骤见 `docs/数据源接入.md`。
+- `scripts/curate_data.py` 建表走 `data/schema.py`，空库也能跑：删掉
+  `data/warehouse.duckdb` 后重跑即可重建五张表（`symbols` / `bars_daily` /
+  `close_adj` / `trading_calendar` / `corporate_actions`）。
 
 ## 运行
 
