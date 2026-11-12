@@ -14,7 +14,7 @@
 
 初稿审阅发现五处会卡住实现或让数值静默变化的问题。本版逐条修正，改动的口径以本节为准。
 
-1. **yahoo 数据只进 bronze，不进 warehouse 主表。** 理由见「设计决策 7」。初稿让多源合表，实测会让 `avg20` 的 NaN 率从 1.40% 升到 34.33%，流动性门槛大面积失效。
+1. **yahoo 数据只进 bronze，不进 warehouse 主表。** 理由见「设计决策 7」。初稿让多源合表，实测会让 `avg20` 的 NaN 率从 63.25% 升到 84.54%，流动性门槛大面积失效。
 2. **`symbol_id` 改成就地保留已有映射。** 初稿按 ticker 重排，实测加入 8 个 yahoo ticker 会让 1259 个存量标的换号，`symbols` 指纹变，历史 run 的 `data_snapshot_id` 全部失效。
 3. **`data_snapshot_id` 只枚举进 warehouse 的源。** 否则抓一次 yahoo 就会换掉所有历史 run 的身份。
 4. **yahoo provider 改用 `Ticker.history`。** 实测 `yf.download` 会吞掉 `YFRateLimitError` 并返回空表，初稿的重试是死代码。
@@ -30,7 +30,7 @@
 4. **成交量保留源单位，单位记在 `volume_unit`。** 取值为 `lot` 或 `share`。`curate` 按 `volume_unit` 算 `amount`，`lot` 乘 100，`share` 乘 1。这样 tushare 的 `amount` 数值与现在完全一致。
 5. **`data_snapshot_id` 只枚举「进 warehouse」的源。** `SourceSpec.feeds_warehouse` 为 `True` 的源，其 bronze 文件才进快照。加一个进主表的源时快照自动变，加一个只做补充的源时快照不动。
 6. **不改策略、不改回测引擎、不改 `config/params.yaml`。** 首期新增的标的不进策略池，也不进 warehouse。
-7. **yahoo 数据只落 bronze，不进 warehouse。** `SourceSpec.feeds_warehouse = False`。仓库实测：混入一个港股标的会让价格面板从 1838 行变 1918 行，`rolling(20).mean()` 的有效窗口被稀释，`avg20` 的 NaN 率从 1.40% 升到 34.33%，`min_avg_amount20`（5,000,000）门槛在 1816 个格子上静默失效。要进主表必须先改 `pipeline.load_prices` 的取数范围与 `data/calendar.py` 的 `trading_days` 过滤条件，属于独立一期。
+7. **yahoo 数据只落 bronze，不进 warehouse。** `SourceSpec.feeds_warehouse = False`。仓库实测（2026-11-12 复现，见 `docs/数据源接入.md`）：混入一个港股标的会让价格面板从 1838 行变 2905 行，`rolling(20).mean()` 的有效窗口被稀释，`avg20` 的 NaN 率从 63.25% 升到 84.54%，`min_avg_amount20`（5,000,000）门槛在 A 股列上少通过 323,859 个格子。要进主表必须先改 `pipeline.load_prices` 的取数范围与 `data/calendar.py` 的 `trading_days` 过滤条件，属于独立一期。
 8. **`symbol_id` 就地保留。** 分配规则：已有 ticker 沿用 warehouse `symbols` 表里的 `symbol_id`，新 ticker 从 `max(symbol_id) + 1` 起按 ticker 字典序依次追加。首次建库（无已有映射）时按 ticker 字典序从 1 连续编号，与现有仓库一致。
 9. **yfinance 抓数走 `Ticker.history`，不走 `yf.download`。** 实测 `yf.download` 在 `multi._download_one` 里用 `except Exception` 兜住一切并返回空表，`YFRateLimitError` 永远传不出来。`Ticker.history` 在 `scrapers/history.py:297` 显式重抛该异常。默认 `raise_errors=False` 时它返回带列名的空表，不抛异常。
 
@@ -113,7 +113,7 @@
 - Produces: `SYMBOL_COLUMNS: tuple[str, ...] == ("ticker", "name", "currency", "exchange", "calendar", "listed_on", "volume_unit")`。
 - Produces: `CALENDAR_COLUMNS: tuple[str, ...] == ("exchange", "ts", "is_open", "session_close_utc", "source")`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_providers_base.py
@@ -210,12 +210,12 @@ def test_volume_unit_must_be_known():
     assert base.VOLUME_UNITS == ("lot", "share")
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_providers_base.py -q`
 Expected: FAIL，`ModuleNotFoundError: No module named 'etf_rotation.data.providers'`
 
-- [ ] **Step 3: 实现 `base.py` 与包初始化**
+- [x] **Step 3: 实现 `base.py` 与包初始化**
 
 `base.py` 写常量、`Provider` 协议（用 `typing.Protocol`，不加 `@runtime_checkable`，本计划不做 `isinstance` 检查）、`validate_bars`。
 
@@ -231,12 +231,12 @@ Expected: FAIL，`ModuleNotFoundError: No module named 'etf_rotation.data.provid
 
 `providers/__init__.py` 只导出 `base` 里的常量与类，本 Task 不写注册表。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_providers_base.py -q`
 Expected: 11 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/etf_rotation/data/providers/__init__.py src/etf_rotation/data/providers/base.py tests/test_providers_base.py
@@ -268,7 +268,7 @@ git commit -m "feat(data): add provider contract and bars validation"
 - 说明（重要）：`all_sources()` 是**函数**，每次调用重新构造 `SourceSpec`。tushare 的 `extra` 里那个 `FETCHED.glob("*.parquet")` 因此每次求值，同进程内新落盘的文件也能进快照，不存在导入时求值的陈旧问题。
 - 说明：`load_builtin()` 幂等，重复调用不抛错。内置的两个 provider 由 Task 3 与 Task 4 各自在模块底部调用 `register`，并在 `providers/__init__.py` 的 `load_builtin()` 里集中导入。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_sources.py
@@ -372,12 +372,12 @@ def test_fetched_glob_is_evaluated_per_call(tmp_path, monkeypatch):
     assert fetched / "new.parquet" in after.extra
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_sources.py -q`
 Expected: FAIL，`ImportError: cannot import name 'sources'`
 
-- [ ] **Step 3: 实现注册表与 `sources.py`**
+- [x] **Step 3: 实现注册表与 `sources.py`**
 
 `providers/__init__.py` 加模块级 `_REGISTRY: dict[str, Provider]`、`register`、`get`、`available`、`load_builtin`（幂等，内部 import 两个 provider 模块触发各自的注册）。
 
@@ -412,12 +412,12 @@ YAHOO_CALENDAR = _p("ETF_YAHOO_CALENDAR_PARQUET", ROOT / "data/bronze/yahoo/trad
 
 `data_snapshot_id` 现在仍走旧逻辑，本 Task 不动，Task 5 切换。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_sources.py -q`
 Expected: 9 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/etf_rotation/data/sources.py src/etf_rotation/data/providers/__init__.py src/etf_rotation/data/paths.py tests/test_sources.py
@@ -446,7 +446,7 @@ git commit -m "feat(data): add provider registry and bronze source specs"
 - 说明：`fetch_symbols` 返回的 `SYMBOL_COLUMNS` 里 `volume_unit` 固定填 `"share"`。
 - 说明：`Ticker.history` 返回**平铺列**（实测 `["Open","High","Low","Close","Adj Close","Volume"]`），不是 `yf.download` 的 MultiIndex。`bars_from_raw` 只处理平铺列，遇到 MultiIndex 时先 `droplevel` 兜底。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_provider_yahoo.py
@@ -555,12 +555,12 @@ def test_fetch_symbols_falls_back_to_ticker_name(monkeypatch):
     assert out.loc[0, "volume_unit"] == "share"
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_provider_yahoo.py -q`
 Expected: FAIL，`ImportError: cannot import name 'yahoo'`
 
-- [ ] **Step 3: 实现 `yahoo.py`**
+- [x] **Step 3: 实现 `yahoo.py`**
 
 实现要点：
 
@@ -575,12 +575,12 @@ Expected: FAIL，`ImportError: cannot import name 'yahoo'`
 - `fetch_symbols` 用 `_get_info(ticker)` 拿 `shortName`，失败时名字退回 ticker 本身。`listed_on` 由 `firstTradeDateMilliseconds` 换算，缺失为 `NaT`。
 - `fetch_calendar` 本期返回空表加 `CALENDAR_COLUMNS`，跨市场日历留到后续计划。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_provider_yahoo.py -q`
 Expected: 9 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/etf_rotation/data/providers/yahoo.py tests/test_provider_yahoo.py
@@ -606,7 +606,7 @@ git commit -m "feat(data): add yahoo provider for HK and US ETFs"
 - 行为保持：`ingest.fetch_index_daily` 与 `ingest.fetch_fund_basic` 的签名和返回列不变，`tests/test_ingest.py` 现有断言必须继续通过。
 - 说明：`to_contract` 同时服务两条路径。抓数时传 API 返回的多块日帧，`curate` 时传 bronze 读出的单块日帧。两条路径共用同一份转换代码，避免口径分叉。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_provider_tushare.py
@@ -707,12 +707,12 @@ def test_unknown_ticker_suffix_raises():
         tushare.symbols_from_fund_basic(fb)
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_provider_tushare.py -q`
 Expected: FAIL，`ImportError: cannot import name 'tushare'`
 
-- [ ] **Step 3: 实现 `tushare.py` 并让 `ingest.py` 转调**
+- [x] **Step 3: 实现 `tushare.py` 并让 `ingest.py` 转调**
 
 `tushare.py` 实现 `TushareProvider`，构造签名 `TushareProvider(token: str | None = None)`。`token` 为 None 时在 `fetch_bars` / `fetch_symbols` / `fetch_calendar` 入口调 `config.load_token()`，取不到就抛 `RuntimeError("TUSHARE_TOKEN missing")`。这样模块底部注册一个无 token 实例不会在导入时炸，也守住「token 不落盘」的纪律。
 
@@ -736,12 +736,12 @@ def _normalize(frame: pd.DataFrame, symbols: pd.DataFrame) -> pd.DataFrame:
 
 `ingest.py` 保留两个公开函数但改为转调 provider 的低层方法，避免两处各写一份请求逻辑。`fetch_index_daily` 的返回列 `["ts_code", "ts", "close"]` 与重试次数 3 次、`sleep 1.5` 完全不变。
 
-- [ ] **Step 4: 跑两个测试文件确认通过**
+- [x] **Step 4: 跑两个测试文件确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_provider_tushare.py tests/test_ingest.py -q`
 Expected: 9 passed（其中 `test_ingest.py` 的 1 个用例必须仍然通过）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/etf_rotation/data/providers/tushare.py src/etf_rotation/data/ingest.py tests/test_provider_tushare.py tests/test_ingest.py
@@ -762,7 +762,7 @@ git commit -m "refactor(data): move tushare fetch into provider, keep ingest API
 - 行为变化：`snapshot.data_snapshot_id()` 改用 `sources.warehouse_inputs()`。**tushare 数据不变时必须返回与改动前相同的 id**，这是本 Task 的硬性验收条件。
 - 行为不变：yahoo 文件存在与否都不影响 `data_snapshot_id`，因为它的 `feeds_warehouse = False`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_snapshot_multisource.py
@@ -816,12 +816,12 @@ def test_third_source_needs_no_snapshot_edit(tmp_path, monkeypatch):
     assert after - before == {third.bars, third.symbols}
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_snapshot_multisource.py -q`
 Expected: FAIL。现状 `data_snapshot_id` 读的是写死的 `paths` 列表，monkeypatch `sources.all_sources` 不起作用，三个用例都失败。先记录实际报错再改代码。
 
-- [ ] **Step 3: 改 `snapshot.py`**
+- [x] **Step 3: 改 `snapshot.py`**
 
 只改 `data_snapshot_id` 所在的这一块，加一个可测试的中间函数：
 
@@ -842,7 +842,7 @@ def data_snapshot_id() -> str:
 
 注意导入方向：`sources` 导入 `paths`，`snapshot` 导入 `sources` 与 `paths`，不要反向导入，否则循环。
 
-- [ ] **Step 4: 跑测试并核对 tushare id 未变**
+- [x] **Step 4: 跑测试并核对 tushare id 未变**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_snapshot_multisource.py tests/test_snapshot_ledger.py -q`
 Expected: 全部 passed
@@ -850,7 +850,7 @@ Expected: 全部 passed
 Run: `.venv\Scripts\python.exe -c "from etf_rotation.data import snapshot; print(snapshot.data_snapshot_id())"`
 Expected: 输出 `cbcc8bf8953b`（这是 `reports/front-design/DESIGN.md` 记录的当前快照 id，审阅时已实测一致）。输出不同说明文件枚举口径变了，必须停下来对齐，不许继续。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/etf_rotation/data/snapshot.py tests/test_snapshot_multisource.py tests/test_snapshot_ledger.py
@@ -881,7 +881,7 @@ git commit -m "feat(data): derive snapshot id from warehouse-feeding sources"
 - 行为要求：`trading_calendar` 的 `exchange` 仍写 `"SSE"` 一份。多市场日历会让 `trading_days` 返回重复日期，必须有独立一期先改过滤条件。
 - 行为要求：`symbol_id` 必须与改动前完全一致，否则 `symbols` 指纹变，`data_snapshot_id` 变。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_curate_multisource.py
@@ -1013,12 +1013,12 @@ def test_build_trading_calendar_still_returns_sse_single_calendar():
     assert cal["ts"].is_unique
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_curate_multisource.py -q`
 Expected: FAIL，`AttributeError: module 'etf_rotation.data.curate' has no attribute 'amount_from_volume'`
 
-- [ ] **Step 3: 实现 curate 新函数并改 `scripts/curate_data.py`**
+- [x] **Step 3: 实现 curate 新函数并改 `scripts/curate_data.py`**
 
 `curate.py` 新增 `amount_from_volume`、`merge_sources`、`assign_symbol_ids`、`calendar_for_exchange`、`build_calendar_from_bars`、`load_contract`。`validate_ohlcv`、`adjusted_close` 不改。`build_trading_calendar` 保留并转调 `build_calendar_from_bars(bars, "CN", "tushare")`，`exchange` 写 `"SSE"`，让 `test_curate.py` 继续通过且 `trading_calendar` 内容不变。
 
@@ -1045,12 +1045,12 @@ _CONTRACT_LOADERS = {"tushare": _load_tushare_contract}
 
 旧 bronze 没有 `volume_unit` 列，用 `spec.default_volume_unit` 补齐。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_curate_multisource.py tests/test_curate.py tests/test_snapshot_ledger.py -q`
 Expected: 全部 passed
 
-- [ ] **Step 5: 重建 warehouse 并核对身份未变**
+- [x] **Step 5: 重建 warehouse 并核对身份未变**
 
 Run: `.venv\Scripts\python.exe scripts\curate_data.py`
 Expected: 打印 `curated <行数> bars`，行数与改前一致（审阅时实测 2724037 行、2639 个标的）
@@ -1058,7 +1058,7 @@ Expected: 打印 `curated <行数> bars`，行数与改前一致（审阅时实�
 Run: `.venv\Scripts\python.exe -c "from etf_rotation.data import snapshot; print(snapshot.data_snapshot_id())"`
 Expected: 仍为 `cbcc8bf8953b`。变了说明 `symbol_id` 或 `adjusted` 数值动了，必须回查。
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/etf_rotation/data/curate.py scripts/curate_data.py tests/test_curate_multisource.py tests/test_curate.py
@@ -1082,7 +1082,7 @@ git commit -m "feat(data): curate warehouse sources with real currency and volum
 - 行为要求：只写 bronze，**不调 curate，不写 warehouse**。yahoo 目前是补充源，`feeds_warehouse = False`。
 - 行为要求：不支持增量追加。每次全量覆盖写 `bars_daily.parquet`，因为追加会让同一 ticker 出现重复 `(ticker, ts)`，`validate_bars` 会拒绝。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_fetch_yahoo.py
@@ -1167,12 +1167,12 @@ def test_duplicate_rows_exit_nonzero(tmp_path, monkeypatch):
     assert code == 1
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_fetch_yahoo.py -q`
 Expected: FAIL，`FileNotFoundError`，脚本不存在
 
-- [ ] **Step 3: 实现脚本**
+- [x] **Step 3: 实现脚本**
 
 要点：
 
@@ -1184,12 +1184,12 @@ Expected: FAIL，`FileNotFoundError`，脚本不存在
 - 抓完打印行数、日期范围、每个 ticker 的缺失率。
 - `--out` 缺省时用 `paths.YAHOO_BARS.parent`。设了 `--out` 就完全以它为准，两条路径都从它拼出来。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_fetch_yahoo.py -q`
 Expected: 3 passed
 
-- [ ] **Step 5: 真跑一次并核对快照未变**
+- [x] **Step 5: 真跑一次并核对快照未变**
 
 Run: `.venv\Scripts\python.exe scripts\fetch_yahoo.py 2015-01-01 2026-07-31`
 Expected: 至少 `2800.HK` 与 `SPY` 各 2000 行以上
@@ -1197,7 +1197,7 @@ Expected: 至少 `2800.HK` 与 `SPY` 各 2000 行以上
 Run: `.venv\Scripts\python.exe -c "from etf_rotation.data import snapshot; print(snapshot.data_snapshot_id())"`
 Expected: 仍为 `cbcc8bf8953b`。yahoo 的 `feeds_warehouse = False`，抓数不换 run 身份。
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add scripts/fetch_yahoo.py tests/test_fetch_yahoo.py
@@ -1220,7 +1220,7 @@ git commit -m "feat(scripts): add yahoo fetch script with atomic parquet writes"
 - Produces: `crosscheck_sources.load_yahoo_close(ticker: str, bars_path: Path) -> pd.Series`，从 yahoo bronze 里取原始 `close`（不是复权价），与 `pipeline.load_prices` 的后复权口径只比日收益。
 - 产物写到 `reports/source_crosscheck.json`，只出报告，不回写 warehouse，不参与回测。实现时在 `.gitignore` 的「Generated reports & artifacts」段落加一行 `reports/source_crosscheck.json`，与其他派生 json 同处理。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```python
 # tests/test_crosscheck_sources.py
@@ -1295,12 +1295,12 @@ def test_load_yahoo_close_reads_bronze_contract(tmp_path):
     assert float(s.iloc[-1]) == pytest.approx(1.1)
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_crosscheck_sources.py -q`
 Expected: FAIL，脚本不存在
 
-- [ ] **Step 3: 实现脚本**
+- [x] **Step 3: 实现脚本**
 
 要点：
 
@@ -1310,12 +1310,12 @@ Expected: FAIL，脚本不存在
 - 脚本在 yahoo bronze 缺失时打印提示并退出 0，不报错。
 - 逐对比较时任一序列为空只跳过该对并记录，不中断整轮。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_crosscheck_sources.py -q`
 Expected: 5 passed
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/crosscheck_sources.py tests/test_crosscheck_sources.py .gitignore
@@ -1339,7 +1339,7 @@ git commit -m "feat(scripts): add cross-source daily return comparison"
 - Produces: 一份给后来者看的接入指南，说明加第三个源要改哪五个位置。
 - 说明：本 Task **不改 `AGENTS.md`**。工作区指令文件由维护者在合并后单独确认，实现者不动它。
 
-- [ ] **Step 1: 更新依赖与示例环境变量**
+- [x] **Step 1: 更新依赖与示例环境变量**
 
 `pyproject.toml` 的 `dependencies` 加 `"yfinance>=1.7"`。
 
@@ -1347,7 +1347,7 @@ git commit -m "feat(scripts): add cross-source daily return comparison"
 
 注意：工作区里 `.env.example` 与 `requirements.txt` 已有未提交改动（AmazingData 相关）。开工前先让维护者处理，不要顺手带进本计划的 commit。
 
-- [ ] **Step 2: 写 `docs/数据源接入.md`**
+- [x] **Step 2: 写 `docs/数据源接入.md`**
 
 按 zh-plain 写。必须覆盖：
 
@@ -1355,18 +1355,18 @@ git commit -m "feat(scripts): add cross-source daily return comparison"
 - bar 长表 12 列契约，以及 `adj_factor` 的比例语义。
 - `volume_unit` 的取值与 `amount` 换算公式。
 - 加新源的五个改动点：新建 `providers/<name>.py`、在 `sources.all_sources()` 加一项并显式声明 `feeds_warehouse`、在 `providers/__init__.py` 的 `load_builtin()` 注册、在 `curate.load_contract` 的分发表加一项、在 `curate_data.py` 确认单位映射与交易所口径。
-- **重点写清「进 warehouse 的代价」**：`pipeline.load_prices` 用 `pivot` 把全部 ticker 透成列，日期取并集。混入不同市场的交易日会稀释 `rolling(20).mean()` 的有效窗口。本期实测把 `avg20` 的 NaN 率从 1.40% 抬到 34.33%。所以新源默认 `feeds_warehouse = False`。
+- **重点写清「进 warehouse 的代价」**：`pipeline.load_prices` 用 `pivot` 把全部 ticker 透成列，日期取并集。混入不同市场的交易日会稀释 `rolling(20).mean()` 的有效窗口。本期实测把 `avg20` 的 NaN 率从 63.25% 抬到 84.54%，流动性门槛少通过 323,859 个 A 股格子。所以新源默认 `feeds_warehouse = False`。
 - **写清现有数据流**（照抄本文件「现有数据流」一节的表格），说明回测读 warehouse 不读 bronze，以及 `warehouse` 缺失时没有兜底。
 - yahoo 的限速事实：`YfConfig.network.retries` 默认 0，429 不自动重试，`yf.download` 会吞掉 `YFRateLimitError`，所以 provider 走 `Ticker.history` 并自己退避。
 - 一条命令的例子：`scripts/fetch_yahoo.py` 与 `scripts/crosscheck_sources.py`。
 
-- [ ] **Step 3: 回填假设账本与 README**
+- [x] **Step 3: 回填假设账本与 README**
 
 `docs/assumptions.md` 加 H11 一行：数据源单一性。代码位置写 `data/sources.py`，当前值写「tushare 主源（进 warehouse）+ yahoo 港美补充（仅 bronze）」，敏感性候选写「yahoo 全替代」，网格化写「❌ 结构」。同时改 H9 的说明，加一句「yahoo 的 `Adj Close / Close` 可用作复权口径对照，见 `scripts/crosscheck_sources.py`」。
 
 `README.md` 的「数据」一节加 yahoo 的两条命令与路径覆盖变量。同时补一句：回测读 `warehouse.duckdb`，bronze 只供指数与基础信息，改 bronze 后必须重跑 `scripts/curate_data.py`。
 
-- [ ] **Step 4: 全量验收**
+- [x] **Step 4: 全量验收**
 
 Run: `.venv\Scripts\python.exe -m pytest tests -q`
 Expected: 全部 passed。记录准确数字（改前基线是 **297 passed**，耗时约 104 秒，本次新增用例会变多）。
@@ -1380,7 +1380,7 @@ Expected: 全部 passed。这三个文件覆盖策略链与日历，不通过说
 Run: `.venv\Scripts\python.exe scripts\run_backtest.py 2019-01-01 2026-07-31`
 Expected: 指标与改前逐值一致。改前先跑一次存下 `metrics.json`，改后再跑一次逐字段比对。本计划不碰策略与价格数据，必须零变化。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add docs/数据源接入.md docs/assumptions.md README.md CHANGELOG.md .env.example pyproject.toml
@@ -1393,13 +1393,31 @@ git commit -m "docs: document multi-source provider layer and yahoo setup"
 
 全部完成后再勾。
 
-- [ ] `pytest tests -q` 全绿，用例数比改前 297 多。
-- [ ] `data_snapshot_id()` 仍为 `cbcc8bf8953b`，且跑完 `fetch_yahoo.py` 后仍不变。
-- [ ] `run_backtest.py 2019-01-01 2026-07-31` 的指标与改前逐值一致（本计划不碰策略与价格数据，必须零变化）。
-- [ ] `scripts/curate_data.py` 重建 warehouse 后，`close_adj` 与 `bars_daily` 行数与改前一致（2724037 行，2639 个标的），`data_snapshot_id()` 不变。
-- [ ] `symbols` 表里存量标的的 `symbol_id` 与改前完全一致，新增标的从 `max + 1` 起。
-- [ ] `trading_calendar` 仍只有 `exchange = 'SSE'` 一份，`trading_days` 返回的索引唯一且升序。
-- [ ] `scripts/fetch_yahoo.py` 能拉到 `2800.HK` 与 `SPY` 各 2000 行以上，且不写 warehouse。
-- [ ] `scripts/crosscheck_sources.py` 产出 `reports/source_crosscheck.json`，`513100.SH` 对 `513100.SS` 的日收益相关系数大于 0.99。低于这个值时把实测值写进报告，不要改阈值掩盖。
-- [ ] `.env` 未进 git，token 未出现在任何日志或文档里。
-- [ ] `AGENTS.md` 未被本计划的 commit 触碰。
+- [x] `pytest tests -q` 全绿，用例数比改前 297 多。
+- [x] `data_snapshot_id()` 仍为 `cbcc8bf8953b`，且跑完 `fetch_yahoo.py` 后仍不变。
+- [x] `run_backtest.py 2019-01-01 2026-07-31` 的指标与改前逐值一致（本计划不碰策略与价格数据，必须零变化）。
+- [x] `scripts/curate_data.py` 重建 warehouse 后，`close_adj` 与 `bars_daily` 行数与改前一致（2724037 行，2639 个标的），`data_snapshot_id()` 不变。
+- [x] `symbols` 表里存量标的的 `symbol_id` 与改前完全一致，新增标的从 `max + 1` 起。
+- [x] `trading_calendar` 仍只有 `exchange = 'SSE'` 一份，`trading_days` 返回的索引唯一且升序。
+- [x] `scripts/fetch_yahoo.py` 能拉到 `2800.HK` 与 `SPY` 各 2000 行以上，且不写 warehouse。
+- [x] `scripts/crosscheck_sources.py` 产出 `reports/source_crosscheck.json`，`513100.SH` 对 `513100.SS` 的日收益相关系数大于 0.99。低于这个值时把实测值写进报告，不要改阈值掩盖。
+- [x] `.env` 未进 git，token 未出现在任何日志或文档里。
+- [x] `AGENTS.md` 未被本计划的 commit 触碰。
+
+## 执行记录
+
+2026-11-12 复核。9 个 Task 的代码在 `8b405c3`..`3b81f21`，另有两次加固提交 `7b419f5` 与 `a704d34`。
+
+| 验收项 | 实测值 |
+|---|---|
+| `pytest tests -q` | 370 passed，106 秒（改前基线 297） |
+| `data_snapshot_id()` | `cbcc8bf8953b`，跑完 yahoo 抓数后不变 |
+| 基准回测指标 | 45 个指标与基线 run `4b303fe538c2`（`git_sha=5016f25`）逐值零差异 |
+| `bars_daily` / `close_adj` | 各 2724037 行，2639 个标的 |
+| `symbols.symbol_id` | 1..2861 连续且按 ticker 字典序，无 yahoo 标的混入 |
+| `trading_calendar` | 2855 行，只有 `SSE` 一份，`trading_days` 1838 天唯一升序 |
+| yahoo bronze | 10 个 ticker、25026 行，`2800.HK` 2848 行、`SPY` 2910 行 |
+| 双源日收益相关 | `513100.SH` vs `513100.SS` 0.99988，`518880.SH` vs `.SS` 0.99999 |
+| `verify_warehouse(strict=True)` | 通过，指纹与 manifest 一致 |
+
+本版修订第 1、2 条与设计决策 7 的 `avg20` 数字在 2026-11-12 重新实测：回测窗口面板 1838 行加 `2800.HK` 后变 2905 行，NaN 率 63.25% 升到 84.54%，A 股列上流动性门槛少通过 323,859 个格子。早期写的「1.40% 升到 34.33%」「1918 行」「1816 个格子」按当前数据无法复现，已整篇替换。
