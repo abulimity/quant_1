@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "da482a2f-7076-4ee5-9532-6c353315bb71",
+  "status": "current",
+  "command": "deliver",
+  "type": "dataflow",
+  "input": "D:\\project\\quant_1\\docs\\diagrams\\data-flow-design.dataflow.json",
+  "output": "D:\\project\\quant_1\\docs\\diagrams\\data-flow-design.html",
+  "specification": {
+    "sha256": "2e746694aeb59b444860befbe741386543bcefdfdf59f55e6d0f4691679d72d6",
+    "bytes": 5157
+  },
+  "artifact": {
+    "sha256": "bf0007d6ef9c8d2a968686ca302821e47797f7501bc30c6f70f7186bdec48598",
+    "bytes": 761281
+  }
+}

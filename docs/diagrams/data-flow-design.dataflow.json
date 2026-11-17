@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "ETF 轮动数据流目标设计",
+    "locale": "zh-CN",
+    "output": "docs/diagrams/data-flow-design.html",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      690
+    ]
+  },
+  "stages": [
+    {
+      "label": "抓数"
+    },
+    {
+      "label": "落地"
+    },
+    {
+      "label": "入仓"
+    },
+    {
+      "label": "库与身份"
+    },
+    {
+      "label": "消费"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "tushare",
+      "type": "external",
+      "label": "tushare",
+      "sublabel": "主源",
+      "stage": 0,
+      "row": 0,
+      "tag": "provider"
+    },
+    {
+      "id": "yahoo",
+      "type": "external",
+      "label": "yahoo",
+      "sublabel": "补充源",
+      "stage": 0,
+      "row": 2,
+      "tag": "provider"
+    },
+    {
+      "id": "bronze",
+      "type": "database",
+      "label": "bronze",
+      "sublabel": "不可变落盘",
+      "stage": 1,
+      "row": 0,
+      "tag": "sha256"
+    },
+    {
+      "id": "ledger",
+      "type": "security",
+      "label": "ingest_ledger",
+      "sublabel": "逐日状态",
+      "stage": 1,
+      "row": 2,
+      "tag": "续跑"
+    },
+    {
+      "id": "ingest",
+      "type": "backend",
+      "label": "入仓",
+      "sublabel": "校验加合表",
+      "stage": 2,
+      "row": 0,
+      "tag": "ffill 复权"
+    },
+    {
+      "id": "warehouse",
+      "type": "database",
+      "label": "warehouse",
+      "sublabel": "五表加事务",
+      "stage": 3,
+      "row": 0,
+      "tag": "版本共存"
+    },
+    {
+      "id": "snapshot",
+      "type": "security",
+      "label": "snapshot_id",
+      "sublabel": "全表指纹",
+      "stage": 3,
+      "row": 2,
+      "tag": "含日历"
+    },
+    {
+      "id": "gate",
+      "type": "backend",
+      "label": "取数闸门",
+      "sublabel": "先校验后取",
+      "stage": 4,
+      "row": 0,
+      "tag": "不一致即拒"
+    },
+    {
+      "id": "backtest",
+      "type": "backend",
+      "label": "回测",
+      "sublabel": "bt 记账",
+      "stage": 4,
+      "row": 1,
+      "tag": "纯计算"
+    },
+    {
+      "id": "report",
+      "type": "frontend",
+      "label": "报告",
+      "sublabel": "可重建派生",
+      "stage": 4,
+      "row": 2,
+      "tag": "只读镜像"
+    }
+  ],
+  "flows": [
+    {
+      "from": "tushare",
+      "to": "bronze",
+      "label": "行情",
+      "classification": "provider",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "yahoo",
+      "to": "bronze",
+      "label": "补充",
+      "classification": "provider",
+      "variant": "default",
+      "route": "straight"
+    },
+    {
+      "from": "bronze",
+      "to": "ledger",
+      "label": "记账",
+      "classification": "逐日",
+      "variant": "security",
+      "route": "straight",
+      "labelDy": 25
+    },
+    {
+      "from": "bronze",
+      "to": "ingest",
+      "label": "契约",
+      "classification": "12 列",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "ingest",
+      "to": "warehouse",
+      "label": "净数据",
+      "classification": "过闸",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "warehouse",
+      "to": "gate",
+      "label": "面板",
+      "classification": "未校验",
+      "variant": "emphasis",
+      "route": "straight"
+    },
+    {
+      "from": "snapshot",
+      "to": "gate",
+      "label": "身份",
+      "classification": "比对",
+      "variant": "security",
+      "route": "straight"
+    },
+    {
+      "from": "gate",
+      "to": "backtest",
+      "label": "已校验",
+      "classification": "单一入口",
+      "variant": "emphasis",
+      "route": "straight",
+      "labelDy": 25
+    },
+    {
+      "from": "backtest",
+      "to": "report",
+      "label": "产物",
+      "classification": "内容寻址",
+      "variant": "emphasis",
+      "route": "straight",
+      "labelDy": 25
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "必须收紧的三处口径",
+      "items": [
+        "复权因子改 ffill，停牌日只用上一有效值，缺口留 NaN 记号",
+        "snapshot_id 覆盖 trading_calendar 与 corporate_actions 全部字段",
+        "curate 用数据指纹当版本号，不再覆盖同一份历史状态"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "必须新增的两道闸门",
+      "items": [
+        "validate_bars 增加 high 不低于 low、四价为正、close 与 open 落在区间",
+        "取数闸门在回测前比对 warehouse 与 manifest，不一致直接拒绝"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "必须补齐的两条工程能力",
+      "items": [
+        "抓数写 ingest_ledger，中断后只补 failed 与缺失的天",
+        "数据质量指标并入 warehouse.manifest.json，跟着数据身份走"
+      ]
+    }
+  ]
+}
