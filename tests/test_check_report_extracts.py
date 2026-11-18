@@ -280,7 +280,7 @@ def test_caliber_unknown_owner_reported(tmp_path):
     """`基准-年化` 的归属不在闭集。基准行是 Task 6 很可能写的行。"""
     bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("基准-年化"))
     problems = _ignore(tmp_path, bad)
-    assert any("不在" in p and "组合、超额" in p for p in problems), problems
+    assert any("归属「基准」" in p and "组合 或 超额" in p for p in problems), problems
 
 
 def test_caliber_unknown_measure_names_allowed_values(tmp_path):
