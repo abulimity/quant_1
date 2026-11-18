@@ -17,6 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import check_report_extracts  # noqa: E402
 
+CHART_NOTE = "原文为图，未能提取"
+
 GOOD = """# A01 标题
 
 ## 0 识别
@@ -200,6 +202,93 @@ def test_caliber_column_located_by_header(tmp_path):
 def test_missing_caliber_column_reported(tmp_path):
     problems = _ignore(tmp_path, GOOD.replace(TABLE4, TABLE4_NO_CALIBER))
     assert problems == ["「## 4 绩效」表缺少「口径」列"]
+
+
+# ---------------------------------------------------------------- 口径两段式
+
+
+VALID_CALIBERS = (
+    "组合-年化",
+    "超额-累计",
+    "组合-最大回撤",
+    "超额-最大回撤",
+    "组合-夏普",
+    "组合-换手率",
+    "超额-信息比率",
+    "组合-年内",
+)
+
+
+def _perf_row(caliber, value="8.97%"):
+    return f"| 年化 | {value} | {caliber} | p3 |"
+
+
+def test_valid_calibers_pass(tmp_path):
+    """两段式的合法取值全部通过，覆盖收益与风险两类度量。"""
+    for caliber in VALID_CALIBERS:
+        ok = GOOD.replace(_perf_row("组合-年化"), _perf_row(caliber))
+        assert _ignore(tmp_path, ok) == [], caliber
+
+
+def test_risk_measure_caliber_passes(tmp_path):
+    """回撤行用 `组合-最大回撤`，数值是图表标记，必须通过。"""
+    ok = GOOD.replace(
+        _perf_row("组合-年化"),
+        _perf_row("组合-年化") + "\n" + _perf_row("组合-最大回撤", CHART_NOTE),
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_caliber_without_owner_reported(tmp_path):
+    """裸的 `最大回撤` 缺归属，必须拦住。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("最大回撤"))
+    problems = _ignore(tmp_path, bad)
+    assert any("组合-年化" in p for p in problems), problems
+
+
+def test_caliber_unknown_measure_reported(tmp_path):
+    """`组合-久期` 的度量不在闭集。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("组合-久期"))
+    assert any("久期" in p for p in _ignore(tmp_path, bad))
+
+
+def test_caliber_without_measure_reported(tmp_path):
+    """`组合` 缺度量。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("组合"))
+    assert any("口径" in p for p in _ignore(tmp_path, bad))
+
+
+def test_caliber_empty_measure_reported(tmp_path):
+    """`组合-` 的度量为空。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("组合-"))
+    assert any("度量为空" in p for p in _ignore(tmp_path, bad))
+
+
+def test_caliber_empty_owner_reported(tmp_path):
+    """`-年化` 的归属为空。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("-年化"))
+    assert any("归属为空" in p for p in _ignore(tmp_path, bad))
+
+
+def test_bare_year_measure_rejected(tmp_path):
+    """裸的 `年内` 不含归属，必须拦住。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("年内"))
+    assert any("口径" in p for p in _ignore(tmp_path, bad))
+
+
+def test_emphasis_around_risk_caliber_passes(tmp_path):
+    """强调符剥离对风险度量口径同样有效。"""
+    ok = GOOD.replace(_perf_row("组合-年化"), _perf_row("**组合-最大回撤**"))
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_caliber_column_located_by_header_for_risk_measure(tmp_path):
+    """口径在 5 列表的第 4 列时，风险度量同样按表头定位。"""
+    table = TABLE4_FIVE_COLS.replace(
+        "| 年化 | 8.97% | p3 | 组合-年化 | 重点 |",
+        "| 回撤 | -8.26% | p3 | 组合-最大回撤 | 重点 |",
+    )
+    assert _ignore(tmp_path, GOOD.replace(TABLE4, table)) == []
 
 
 # ---------------------------------------------------------------- Ruling C

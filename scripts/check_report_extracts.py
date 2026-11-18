@@ -5,6 +5,7 @@
 - 八节标题按前缀匹配。标题后跟文字仍算存在，标题重复单独报一条。
 - 围栏代码块内的行不算标题，也不算表格。整篇包在围栏里会因缺标题而失败。
 - 「口径」列按表头文字定位，不写死列号。绩效表可能有 5 列或更多。
+- 口径是两段式 `<归属>-<度量>`。归属只认 `组合` 与 `超额`。度量覆盖收益与风险两类。
 - 骨架在不算通过。绩效表必须有数据行，数值不能为空，`原文为图，未能提取` 是合法数值。
 - 空表、空单元格、`—`、`-`、`N/A`、`待定`、`未知`、`{占位}` 都算没写。只查必填单元格，不全局扫。
 - 「未披露」只认紧邻的「原文」二字。`原文中未披露` 仍算裸的，Task 6 的指令会锁死这个写法。
@@ -42,7 +43,26 @@ HEADING_PORTABILITY = "## 5 可移植性与风险"
 HEADING_VERDICT = "## 6 复现判断"
 HEADING_COMPLETENESS = "## 7 提取完整性"
 
-CALIBERS = {"组合-年化", "组合-累计", "超额-年化", "超额-累计", "年内"}
+# 口径是两段式 `<归属>-<度量>`，两段都是闭集。
+# 归属决定这个数是组合的还是超额的，这是口径列存在的原因。
+# 度量覆盖收益与风险两类指标，第四节要同时装二者。
+CALIBER_OWNERS = ("组合", "超额")
+CALIBER_MEASURES = (
+    "年化",
+    "累计",
+    "最大回撤",
+    "年化波动",
+    "夏普",
+    "卡玛",
+    "信息比率",
+    "跟踪误差",
+    "换手率",
+    "胜率",
+    "年内",
+)
+CALIBER_SEPARATOR = "-"
+CALIBER_SHAPE = f"{CALIBER_OWNERS[0]}-{CALIBER_MEASURES[0]}"
+
 VERDICTS = {"能", "改造成能", "不能"}
 CONFIDENCES = {"高", "中", "低"}
 
@@ -226,8 +246,27 @@ def _check_unknown_in_perf(unknown: list[tuple[int, str, str]]) -> list[str]:
     return problems
 
 
+def _caliber_problem(value: str) -> str | None:
+    """口径值不合法时返回说明，合法返回 None。
+
+    合法形态是 `<归属>-<度量>`。两段都必须在闭集里，都不得为空。
+    """
+    if CALIBER_SEPARATOR not in value:
+        return f"口径值「{value}」缺少归属或度量，期望形如 {CALIBER_SHAPE}"
+    owner, _, measure = value.partition(CALIBER_SEPARATOR)
+    if not owner:
+        return f"口径值「{value}」的归属为空，期望形如 {CALIBER_SHAPE}"
+    if not measure:
+        return f"口径值「{value}」的度量为空，期望形如 {CALIBER_SHAPE}"
+    if owner not in CALIBER_OWNERS:
+        return f"口径值「{value}」的归属「{owner}」不在 {'、'.join(CALIBER_OWNERS)} 之内"
+    if measure not in CALIBER_MEASURES:
+        return f"口径值「{value}」的度量「{measure}」不在闭集内"
+    return None
+
+
 def _check_perf_table(section: list[tuple[int, str]]) -> list[str]:
-    """绩效表逐行校验：表要有数据行，数值要写，口径要在枚举内。"""
+    """绩效表逐行校验：表要有数据行，数值要写，口径要合两段式形态。"""
     table = _first_table(section)
     if table is None:
         return [f"「{HEADING_PERF}」表缺少「{CALIBER_HEADER}」列"]
@@ -254,8 +293,10 @@ def _check_perf_table(section: list[tuple[int, str]]) -> list[str]:
         caliber = cells[caliber_at] if caliber_at < len(cells) else ""
         if _is_placeholder_cell(caliber):
             problems.append(f"「{HEADING_PERF}」第 {lineno} 行缺少口径值")
-        elif caliber not in CALIBERS:
-            problems.append(f"「{HEADING_PERF}」第 {lineno} 行口径值「{caliber}」不在枚举内")
+            continue
+        detail = _caliber_problem(caliber)
+        if detail is not None:
+            problems.append(f"「{HEADING_PERF}」第 {lineno} 行{detail}")
     return problems
 
 
