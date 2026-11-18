@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -21,6 +21,7 @@ paper/_extracted.txt
 /docs/reports/pdf/
 /docs/reports/raw/
 /docs/reports/**/*.pdf
+/docs/reports/.*.part-*
 
 # Generated reports & artifacts
 reports/**/*.png
@@ -76,4 +77,3 @@ desktop.ini
 
 # Front-design deliverables (prototype archive too large for git)
 reports/front-design/*.zip
-
