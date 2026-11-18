@@ -83,6 +83,29 @@ KV_SECTIONS = (
 
 COMPLETENESS_ITEMS = ("来自正文", "来自图表（未提取）", "原文未披露")
 
+# §2 表下的两行散文。它们在表格之外，`_is_placeholder_cell` 扫不到，
+# 所以字面 `N`、`M`、`待定` 能一路过关。这里按标签单独校验取值。
+SIGNAL_PROSE_LABELS = ("因子总数", "其中计入风控层的")
+SIGNAL_PROSE_UNDISCLOSED = "原文未披露"
+SIGNAL_PROSE_ESCAPE = "无法"
+SIGNAL_PROSE_PLACEHOLDERS = (
+    "",
+    "-",
+    "—",
+    "–",
+    "N/A",
+    "n/a",
+    "NA",
+    "待定",
+    "待补",
+    "未知",
+    "未披露",
+)
+# 单个拉丁字母（含 N、M）就是没填。只认单字符，`A 股` 这类正文不误伤。
+SIGNAL_PROSE_LETTER_RE = re.compile(r"^[A-Za-z]$")
+# 取值到句子结束或下一个标签为止。
+SIGNAL_PROSE_STOP = "。"
+
 # 全局占位符，出现在任何位置都报。
 PLACEHOLDER_WORDS = ("TODO", "TBD", "待补")
 
@@ -354,6 +377,56 @@ def _check_signal_table(section: list[tuple[int, str]]) -> list[str]:
     return problems
 
 
+def _check_signal_prose(section: list[tuple[int, str]]) -> list[str]:
+    """§2 表下的散文行也要校验取值，不能被字面占位符蒙混。
+
+    这两行在表格之外，`_is_placeholder_cell` 只看单元格，扫不到它们。
+    计划里原本写 `因子总数：N`，照抄计划的子 agent 会把 `N` 带进产物。
+    """
+    problems: list[str] = []
+    for lineno, line in section:
+        for label in SIGNAL_PROSE_LABELS:
+            start = line.find(label)
+            if start < 0:
+                continue
+            rest = line[start + len(label) :]
+            if not rest.lstrip().startswith(("：", ":")):
+                continue
+            detail = _signal_prose_problem(_signal_prose_value(rest))
+            if detail is not None:
+                problems.append(f"「{HEADING_SIGNAL}」第 {lineno} 行 {label}{detail}")
+    return problems
+
+
+def _signal_prose_value(rest: str) -> str:
+    """取标签冒号之后的取值，截到句号或下一个标签为止。"""
+    body = rest.lstrip()
+    body = body[1:] if body[:1] in ("：", ":") else body
+    cut = len(body)
+    for stop in (SIGNAL_PROSE_STOP,) + tuple(f"{label}：" for label in SIGNAL_PROSE_LABELS):
+        index = body.find(stop)
+        if index >= 0:
+            cut = min(cut, index)
+    return _strip_emphasis(body[:cut])
+
+
+def _signal_prose_problem(value: str) -> str | None:
+    """取值合法返回 None。只认数字、原文未披露、含「无法」的说明。"""
+    if not value:
+        return " 的值为空，填数字或「原文未披露」"
+    if value == SIGNAL_PROSE_UNDISCLOSED:
+        return None
+    if SIGNAL_PROSE_ESCAPE in value:
+        return None
+    if value[:1].isdigit():
+        return None
+    if SIGNAL_PROSE_LETTER_RE.match(value):
+        return f" 的取值「{value}」是字面占位符，填数字或「原文未披露」"
+    if value in SIGNAL_PROSE_PLACEHOLDERS or value.lower() in ("n/a", "na"):
+        return f" 的取值「{value}」是占位符，填数字或「原文未披露」"
+    return f" 的取值「{value}」不是数字、也不是「原文未披露」，请给出计数或说明无法确定"
+
+
 def _check_prose(section: list[tuple[int, str]], heading: str) -> list[str]:
     """段落至少要有一行实词，不能只剩标题。"""
     for index, (_, line) in enumerate(section):
@@ -511,6 +584,7 @@ def check_file(path: Path) -> list[str]:
         problems.extend(_check_prose(sections[HEADING_HYPOTHESIS], HEADING_HYPOTHESIS))
     if HEADING_SIGNAL in sections:
         problems.extend(_check_signal_table(sections[HEADING_SIGNAL]))
+        problems.extend(_check_signal_prose(sections[HEADING_SIGNAL]))
     if HEADING_PERF in sections:
         problems.extend(_check_perf_table(sections[HEADING_PERF]))
     if HEADING_VERDICT in sections:

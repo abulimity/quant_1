@@ -87,7 +87,7 @@ TEMPLATE_EMPTY = """# {code} {标题}
 | 信号 | 定义 | 窗口 | 数据来源 | 需未来数据 | 备注 |
 |---|---|---|---|---|---|
 
-因子总数：N。其中计入风控层的：M。
+因子总数：待补。其中计入风控层的：待补。
 
 ## 3 回测设置
 | 项 | 值 |
@@ -609,6 +609,60 @@ def test_completeness_emphasis_on_all_three_items_passes(tmp_path):
         .replace("- 原文未披露：换手率", "- **原文未披露**：换手率")
     )
     assert _ignore(tmp_path, ok) == []
+
+
+# ---------------------------------------------------------------- N3 §2 散文行
+
+
+def _signal_prose(text):
+    """把 GOOD 的 §2 表换成带指定散文行的版本。"""
+    body = "| t | d | 120d | Wind | 否 | - |\n\n" + text + "\n"
+    return GOOD.replace("| t | d | 120d | Wind | 否 | - |\n", body)
+
+
+def test_signal_prose_literal_letter_rejected(tmp_path):
+    """`因子总数：N` 是计划原稿的写法，必须拦住，否则照抄计划的子 agent 会带进产物。"""
+    problems = _ignore(tmp_path, _signal_prose("因子总数：N。其中计入风控层的：M。"))
+    assert any("因子总数" in p and "字面占位符" in p for p in problems), problems
+    assert any("其中计入风控层的" in p and "字面占位符" in p for p in problems), problems
+
+
+def test_signal_prose_pending_word_rejected(tmp_path):
+    """`待补`、`待定` 都是占位符，不是计数。"""
+    for word in ("待补", "待定", "N/A", "-"):
+        problems = _ignore(tmp_path, _signal_prose(f"因子总数：{word}。"))
+        assert any("因子总数" in p for p in problems), (word, problems)
+
+
+def test_signal_prose_numbers_pass(tmp_path):
+    assert _ignore(tmp_path, _signal_prose("因子总数：3。其中计入风控层的：1。")) == []
+
+
+def test_signal_prose_undisclosed_passes(tmp_path):
+    assert _ignore(tmp_path, _signal_prose("因子总数：原文未披露。其中计入风控层的：原文未披露。")) == []
+
+
+def test_signal_prose_escape_with_reason_passes(tmp_path):
+    """说清「无法」的句子是合法说明，不是占位符。"""
+    ok = _signal_prose("因子总数：原文未披露具体数量，无法从摘要确定。")
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_signal_prose_bare_undisclosed_rejected(tmp_path):
+    """裸的 `未披露` 仍按全局规则报，散文行不给它开后门。"""
+    problems = _ignore(tmp_path, _signal_prose("因子总数：未披露。"))
+    assert any("裸的「未披露」" in p for p in problems), problems
+
+
+def test_signal_prose_rejects_unrelated_prose(tmp_path):
+    """既不是数字也不是「原文未披露」的取值要报，避免写成模糊形容词。"""
+    problems = _ignore(tmp_path, _signal_prose("因子总数：若干。"))
+    assert any("因子总数" in p and "不是数字" in p for p in problems), problems
+
+
+def test_signal_prose_absent_is_not_an_error(tmp_path):
+    """没有这两行散文时不额外报错，该节的下限由表格规则管。"""
+    assert _ignore(tmp_path, GOOD) == []
 
 
 # ---------------------------------------------------------------- CLI
