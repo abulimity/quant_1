@@ -84,7 +84,6 @@ TEMPLATE_EMPTY = """# {code} {标题}
 ## 2 信号构造
 | 信号 | 定义 | 窗口 | 数据来源 | 需未来数据 | 备注 |
 |---|---|---|---|---|---|
-|  |  |  |  |  |  |
 
 因子总数：N。其中计入风控层的：M。
 
@@ -103,7 +102,6 @@ TEMPLATE_EMPTY = """# {code} {标题}
 ## 4 绩效
 | 指标 | 数值 | 口径 | 出处 |
 |---|---|---|---|
-|  |  |  |  |
 
 ## 5 可移植性与风险
 - A 股 ETF 可映射性：
@@ -330,6 +328,7 @@ def test_template_copy_with_only_enums_reported(tmp_path):
     """模板原样复制、只填两个枚举行，至少要报 4 条内容问题。"""
     problems = _ignore(tmp_path, TEMPLATE_EMPTY)
     assert len(problems) >= 4
+    assert any("没有数据行" in p for p in problems)
 
 
 def test_empty_ident_rows_reported(tmp_path):
@@ -440,6 +439,69 @@ def test_second_conflicting_confidence_reported(tmp_path):
 def test_emphasis_around_enum_passes(tmp_path):
     ok = GOOD.replace("- 置信度：中", "- 置信度：**中**").replace(
         "| 8.97% | 组合-年化 | p3 |", "| 8.97% | **组合-年化** | p3 |"
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+# ---------------------------------------------------------------- N1 标签位
+
+
+def test_key_mid_sentence_not_treated_as_label(tmp_path):
+    """键出现在句子中间不算取值行，否则会误报枚举外与矛盾。"""
+    ok = GOOD.replace(
+        "- 置信度：中",
+        "- 置信度：中\n- 审计补充风险：原文未给出置信度的量化依据",
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_key_as_table_first_cell_passes(tmp_path):
+    """`| 置信度 | 中 |` 的标签在第 1 个单元格，不能因为不是 bullet 而漏掉。"""
+    ok = GOOD.replace(
+        "- 置信度：中",
+        "| 项 | 值 |\n|---|---|\n| 置信度 | 中 |",
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_key_as_table_first_cell_still_checked(tmp_path):
+    """表格形态仍要真校验，写错值必须报。"""
+    bad = GOOD.replace(
+        "- 置信度：中",
+        "| 项 | 值 |\n|---|---|\n| 置信度 | 很高 |",
+    )
+    assert any("置信度" in p and "枚举" in p for p in _ignore(tmp_path, bad))
+
+
+def test_key_with_leading_bullet_variants_passes(tmp_path):
+    """`- 置信度：中`、`* 置信度：中`、`+ 置信度：中` 三种前置符都认。"""
+    for mark in ("-", "*", "+"):
+        ok = GOOD.replace("- 置信度：中", f"{mark} 置信度：中")
+        assert _ignore(tmp_path, ok) == [], mark
+
+
+# ---------------------------------------------------------------- N2 §7 标签
+
+
+def test_completeness_label_with_emphasis_passes(tmp_path):
+    """`- **来自正文**：全部` 的标签带强调符，不能报缺项。"""
+    ok = GOOD.replace("- 来自正文：全部", "- **来自正文**：全部")
+    assert _ignore(tmp_path, ok) == []
+
+
+def test_completeness_bullet_variants_pass(tmp_path):
+    """`-`、`*`、`+` 三种 bullet 在 §7 都要认。"""
+    for mark in ("-", "*", "+"):
+        ok = GOOD.replace("- 来自正文：全部", f"{mark} 来自正文：全部")
+        assert _ignore(tmp_path, ok) == [], mark
+
+
+def test_completeness_emphasis_on_all_three_items_passes(tmp_path):
+    """三个 bullet 同时带强调符与不同前置符，仍应全通过。"""
+    ok = (
+        GOOD.replace("- 来自正文：全部", "* **来自正文**：全部")
+        .replace("- 来自图表（未提取）：无", "+ **来自图表（未提取）**：无")
+        .replace("- 原文未披露：换手率", "- **原文未披露**：换手率")
     )
     assert _ignore(tmp_path, ok) == []
 

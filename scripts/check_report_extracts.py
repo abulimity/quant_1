@@ -77,6 +77,13 @@ TRAILING_PUNCT = "。.，"
 FENCE_MARKS = ("```", "~~~")
 SEPARATOR_RE = re.compile(r"^[\s|:-]+$")
 
+# 行首 bullet 符。标签前面可能带这些符号。
+BULLET_CHARS = "-*+ \t"
+# 标签前允许出现的行首符，比对前先剥掉。
+LABEL_LEAD_CHARS = "-*+` \t"
+# 键之后只允许这些字符紧接，否则说明键只是句子里的一部分。
+LABEL_STOP_CHARS = "：:| \t"
+
 
 def _heading_of(line: str) -> str | None:
     """返回该行命中的规范标题，未命中返回 None。按前缀匹配。"""
@@ -315,14 +322,19 @@ def _check_prose(section: list[tuple[int, str]], heading: str) -> list[str]:
 
 
 def _check_completeness(section: list[tuple[int, str]]) -> list[str]:
-    """§7 三个 bullet 的值都必须非空。"""
+    """§7 三个 bullet 的值都必须非空。标签允许带强调符，前置符认三种。"""
     problems: list[str] = []
     for key in COMPLETENESS_ITEMS:
         values: list[str | None] = []
         for _, line in section:
-            body = line.strip().lstrip("-").strip()
-            if body.startswith(key):
-                values.append(_value_after_colon(body))
+            body = line.strip().lstrip(BULLET_CHARS)
+            label = _plain(body).lstrip()
+            if not label.startswith(key):
+                continue
+            rest = label[len(key) :].lstrip()
+            if rest and rest[0] not in LABEL_STOP_CHARS:
+                continue
+            values.append(_value_after_colon(body))
         if not values:
             problems.append(f"「{HEADING_COMPLETENESS}」缺少「{key}」项")
         elif all(v is None or _is_placeholder_cell(v) for v in values):
@@ -341,21 +353,53 @@ def _value_after_colon(line: str) -> str | None:
     return value
 
 
+def _plain(text: str) -> str:
+    """去掉全部 Markdown 强调符与反引号，只留文字，用于标签比对。"""
+    plain = text
+    for char in EMPHASIS_CHARS:
+        plain = plain.replace(char, "")
+    return plain
+
+
+def _label_value(line: str, key: str) -> tuple[bool, str | None]:
+    """键在行首标签位时返回 `(True, 值)`，否则 `(False, None)`。
+
+    行中间出现的键不算标签。例如 `- 审计补充风险：原文未给出置信度…`
+    里的「置信度」在句子中间，不能当成取值的标签行。
+    表格形态 `| 置信度 | 中 |` 的标签是第 1 个单元格。
+    行首的 bullet 符、强调符、反引号、空白先剥掉。
+    """
+    body = line.strip()
+    if body.startswith("|"):
+        cells = _cells(body)
+        if not cells or cells[0] != key:
+            return False, None
+        return True, cells[1] if len(cells) > 1 else None
+
+    label = _plain(body.lstrip(LABEL_LEAD_CHARS)).lstrip()
+    if not label.startswith(key):
+        return False, None
+    rest = label[len(key) :].lstrip()
+    if rest and rest[0] not in LABEL_STOP_CHARS:
+        return False, None
+    return True, _value_after_colon(body)
+
+
 def _check_enum_lines(
     section: list[tuple[int, str]],
     key: str,
     allowed: set[str],
     where: str,
 ) -> list[str]:
-    """逐行校验关键键行，取值互相矛盾时单独报一条。"""
-    hits = [(lineno, line) for lineno, line in section if key in line]
+    """只校验键在行首标签位的行。取值互相矛盾时单独报一条。"""
+    hits = [(lineno, line) for lineno, line in section if _label_value(line, key)[0]]
     if not hits:
         return [f"「{where}」缺少「{key}」行"]
 
     problems: list[str] = []
     seen: list[str] = []
     for lineno, line in hits:
-        value = _value_after_colon(line)
+        _, value = _label_value(line, key)
         if value is not None:
             seen.append(value)
         if value in allowed:
