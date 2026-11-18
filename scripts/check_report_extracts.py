@@ -259,9 +259,15 @@ def _caliber_problem(value: str) -> str | None:
     if not measure:
         return f"口径值「{value}」的度量为空，期望形如 {CALIBER_SHAPE}"
     if owner not in CALIBER_OWNERS:
-        return f"口径值「{value}」的归属「{owner}」不在 {'、'.join(CALIBER_OWNERS)} 之内"
+        return (
+            f"口径值「{value}」的归属「{owner}」不在 {'、'.join(CALIBER_OWNERS)} 之内，"
+            f"可选 {'、'.join(CALIBER_OWNERS)}"
+        )
     if measure not in CALIBER_MEASURES:
-        return f"口径值「{value}」的度量「{measure}」不在闭集内"
+        return (
+            f"口径值「{value}」的度量「{measure}」不在闭集内，"
+            f"可选 {'、'.join(CALIBER_MEASURES)}"
+        )
     return None
 
 

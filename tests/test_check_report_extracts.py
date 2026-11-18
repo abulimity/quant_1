@@ -276,6 +276,22 @@ def test_bare_year_measure_rejected(tmp_path):
     assert any("口径" in p for p in _ignore(tmp_path, bad))
 
 
+def test_caliber_unknown_owner_reported(tmp_path):
+    """`基准-年化` 的归属不在闭集。基准行是 Task 6 很可能写的行。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("基准-年化"))
+    problems = _ignore(tmp_path, bad)
+    assert any("不在" in p and "组合、超额" in p for p in problems), problems
+
+
+def test_caliber_unknown_measure_names_allowed_values(tmp_path):
+    """度量不在闭集时，报错要给出可选值，子 agent 才能自己改对。"""
+    bad = GOOD.replace(_perf_row("组合-年化"), _perf_row("组合-久期"))
+    problems = _ignore(tmp_path, bad)
+    message = next(p for p in problems if "久期" in p)
+    for allowed in ("年化波动", "最大回撤", "夏普", "信息比率"):
+        assert allowed in message, allowed
+
+
 def test_emphasis_around_risk_caliber_passes(tmp_path):
     """强调符剥离对风险度量口径同样有效。"""
     ok = GOOD.replace(_perf_row("组合-年化"), _perf_row("**组合-最大回撤**"))
