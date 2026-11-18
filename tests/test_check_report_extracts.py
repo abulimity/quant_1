@@ -2,8 +2,9 @@
 
 纪律：
 - 全程离线，只写 tmp_path，不碰真实 docs/reports/。
-- 校验器只返回问题，不抛异常。空文件与非 UTF-8 文件都归到问题列表。
+- 校验器只返回问题，不抛异常。空文件、非 UTF-8 文件、畸形 manifest 都归到问题列表。
 - 「口径」列按表头文字定位，不写死列号。真实 extract 的绩效表可能有 5 列。
+- 骨架在不算通过。绩效表要有数据行，数值要写，模板空表不算成品。
 - 「未披露」只认紧邻的「原文」二字。`原文中未披露` 也算裸的。
 - 标题按固定八条前缀匹配，允许标题后跟文字。
 """
@@ -22,6 +23,9 @@ GOOD = """# A01 标题
 | 项 | 值 |
 |---|---|
 | 机构 | 中信证券 |
+| 发布日期 | 2025-11-27 |
+| 报告ID | 8866383 |
+| 页数 | 2 |
 
 ## 1 投资假设
 一句话。
@@ -35,6 +39,8 @@ GOOD = """# A01 标题
 | 项 | 值 |
 |---|---|
 | 样本期 | 2012-2025 |
+| 调仓频率 | 月度 |
+| 成本假设 | 计入 |
 
 ## 4 绩效
 | 指标 | 数值 | 口径 | 出处 |
@@ -58,6 +64,64 @@ GOOD = """# A01 标题
 - 原文未披露：换手率
 """
 
+# 计划里的模板，只有表头没有数据。原样复制就是失败样例。
+TEMPLATE_EMPTY = """# {code} {标题}
+
+## 0 识别
+| 项 | 值 |
+|---|---|
+| 机构 | |
+| 分析师 | |
+| 发布日期 | |
+| 页数 | |
+| 报告ID | |
+| 策略族 | |
+| 原始PDF | docs/reports/pdf/{id}.pdf |
+
+## 1 投资假设
+一句话。它赌的是什么。
+
+## 2 信号构造
+| 信号 | 定义 | 窗口 | 数据来源 | 需未来数据 | 备注 |
+|---|---|---|---|---|---|
+|  |  |  |  |  |  |
+
+因子总数：N。其中计入风控层的：M。
+
+## 3 回测设置
+| 项 | 值 |
+|---|---|
+| 样本期 |  |
+| 样本内外划分 |  |
+| 调仓频率 |  |
+| 持仓数量 |  |
+| 权重方式 |  |
+| 成本假设 |  |
+| 基准 |  |
+| 其他约定 |  |
+
+## 4 绩效
+| 指标 | 数值 | 口径 | 出处 |
+|---|---|---|---|
+|  |  |  |  |
+
+## 5 可移植性与风险
+- A 股 ETF 可映射性：
+- 数据可得性：
+- 原文自认风险：
+- 审计补充风险：
+- 置信度：中
+
+## 6 复现判断
+能否在 bt 框架复现：能。
+理由：—
+
+## 7 提取完整性
+- 来自正文：
+- 来自图表（未提取）：
+- 原文未披露：
+"""
+
 TABLE4 = """## 4 绩效
 | 指标 | 数值 | 口径 | 出处 |
 |---|---|---|---|
@@ -76,6 +140,11 @@ TABLE4_NO_CALIBER = """## 4 绩效
 | 年化 | 8.97% | p3 |
 """
 
+TABLE4_NO_ROWS = """## 4 绩效
+| 指标 | 数值 | 口径 | 出处 |
+|---|---|---|---|
+"""
+
 
 def _write(tmp_path, text, name="x.md"):
     p = tmp_path / name
@@ -87,14 +156,24 @@ def _ignore(tmp_path, text):
     return check_report_extracts.check_file(_write(tmp_path, text))
 
 
+def _swap_lines(text, first, second):
+    lines = text.splitlines(keepends=True)
+    i = lines.index(first + "\n")
+    j = lines.index(second + "\n")
+    lines[i], lines[j] = lines[j], lines[i]
+    return "".join(lines)
+
+
+# ---------------------------------------------------------------- 基础六条
+
+
 def test_good_file_passes(tmp_path):
     assert _ignore(tmp_path, GOOD) == []
 
 
 def test_missing_section_reported(tmp_path):
     bad = GOOD.replace("## 6 复现判断", "## 6 别的")
-    problems = _ignore(tmp_path, bad)
-    assert any("6 复现判断" in p for p in problems)
+    assert any("6 复现判断" in p for p in _ignore(tmp_path, bad))
 
 
 def test_bad_caliber_reported(tmp_path):
@@ -112,16 +191,20 @@ def test_bare_weipilu_reported(tmp_path):
     assert any("原文" in p for p in _ignore(tmp_path, bad))
 
 
+# ---------------------------------------------------------------- Ruling B
+
+
 def test_caliber_column_located_by_header(tmp_path):
     """口径在第 4 列时也必须查这一列，不能写死索引 2。"""
-    good = GOOD.replace(TABLE4, TABLE4_FIVE_COLS)
-    assert _ignore(tmp_path, good) == []
+    assert _ignore(tmp_path, GOOD.replace(TABLE4, TABLE4_FIVE_COLS)) == []
 
 
 def test_missing_caliber_column_reported(tmp_path):
-    bad = GOOD.replace(TABLE4, TABLE4_NO_CALIBER)
-    problems = _ignore(tmp_path, bad)
+    problems = _ignore(tmp_path, GOOD.replace(TABLE4, TABLE4_NO_CALIBER))
     assert problems == ["「## 4 绩效」表缺少「口径」列"]
+
+
+# ---------------------------------------------------------------- Ruling C
 
 
 def test_original_zhong_weipilu_flagged(tmp_path):
@@ -130,12 +213,7 @@ def test_original_zhong_weipilu_flagged(tmp_path):
     assert any("原文未披露" in p for p in _ignore(tmp_path, bad))
 
 
-def _swap_lines(text, first, second):
-    lines = text.splitlines(keepends=True)
-    i = lines.index(first + "\n")
-    j = lines.index(second + "\n")
-    lines[i], lines[j] = lines[j], lines[i]
-    return "".join(lines)
+# ---------------------------------------------------------------- Ruling F
 
 
 def test_heading_order_reported(tmp_path):
@@ -148,9 +226,11 @@ def test_duplicate_heading_reported(tmp_path):
     assert any("重复" in p for p in _ignore(tmp_path, bad))
 
 
+# ---------------------------------------------------------------- Ruling H
+
+
 def test_verdict_trailing_space_passes(tmp_path):
-    ok = GOOD.replace("改造成能。", "改造成能 ")
-    assert _ignore(tmp_path, ok) == []
+    assert _ignore(tmp_path, GOOD.replace("改造成能。", "改造成能 ")) == []
 
 
 def test_verdict_not_in_enum_reported(tmp_path):
@@ -174,12 +254,15 @@ def test_ascii_colon_accepted(tmp_path):
     assert _ignore(tmp_path, ok) == []
 
 
-def test_check_all_reports_missing_extract(tmp_path):
-    """没写的篇目要在结果里留一条问题，不能被静默跳过。"""
+# ---------------------------------------------------------------- Ruling E
+
+
+def _make_root(tmp_path, text):
+    """造一个临时仓库根，manifest 两条记录，只写其中一份 extract。"""
     reports_dir = tmp_path / "docs" / "reports"
     extracts = reports_dir / "extracts"
     extracts.mkdir(parents=True)
-    (extracts / "111.md").write_text(GOOD, encoding="utf-8")
+    (extracts / "111.md").write_text(text, encoding="utf-8")
     manifest = {
         "version": 1,
         "reports": [
@@ -190,7 +273,12 @@ def test_check_all_reports_missing_extract(tmp_path):
     (reports_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
     )
+    return reports_dir
 
+
+def test_check_all_reports_missing_extract(tmp_path):
+    """没写的篇目要在结果里留一条问题，不能被静默跳过。"""
+    _make_root(tmp_path, GOOD)
     out = check_report_extracts.check_all(tmp_path)
     assert set(out) == {"111", "222"}
     assert out["111"] == []
@@ -211,3 +299,164 @@ def test_non_utf8_file_returns_single_problem(tmp_path):
     problems = check_report_extracts.check_file(p)
     assert len(problems) == 1
     assert "UTF-8" in problems[0]
+
+
+# ---------------------------------------------------------------- C1 绩效表内容
+
+
+def test_perf_table_without_data_rows_reported(tmp_path):
+    """只有表头加分隔行，必须报「没有数据行」，不能真空通过。"""
+    problems = _ignore(tmp_path, GOOD.replace(TABLE4, TABLE4_NO_ROWS))
+    assert any("没有数据行" in p for p in problems)
+
+
+def test_perf_value_empty_reported(tmp_path):
+    bad = GOOD.replace("| 年化 | 8.97% | 组合-年化 | p3 |", "| 年化 |  | 组合-年化 | p3 |")
+    assert any("数值为空" in p for p in _ignore(tmp_path, bad))
+
+
+def test_chart_note_accepted_as_value(tmp_path):
+    """图表数字的唯一合法写法是「原文为图，未能提取」。"""
+    ok = GOOD.replace(
+        "| 年化 | 8.97% | 组合-年化 | p3 |", "| 年化 | 原文为图，未能提取 | 组合-年化 | p4 |"
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+# ---------------------------------------------------------------- I1 内容下限
+
+
+def test_template_copy_with_only_enums_reported(tmp_path):
+    """模板原样复制、只填两个枚举行，至少要报 4 条内容问题。"""
+    problems = _ignore(tmp_path, TEMPLATE_EMPTY)
+    assert len(problems) >= 4
+
+
+def test_empty_ident_rows_reported(tmp_path):
+    bad = GOOD.replace("| 机构 | 中信证券 |\n", "| 机构 | — |\n")
+    assert any("机构" in p and "为空" in p for p in _ignore(tmp_path, bad))
+
+
+def test_signal_table_without_rows_reported(tmp_path):
+    bad = GOOD.replace("| t | d | 120d | Wind | 否 | - |\n", "")
+    assert any("信号构造" in p and "没有数据行" in p for p in _ignore(tmp_path, bad))
+
+
+def test_completeness_empty_value_reported(tmp_path):
+    bad = GOOD.replace("- 原文未披露：换手率", "- 原文未披露：")
+    assert any("提取完整性" in p and "原文未披露" in p for p in _ignore(tmp_path, bad))
+
+
+def test_placeholder_dash_in_required_cell_reported(tmp_path):
+    """必填单元格写 `-` 等于没写，但 §2 备注列的 `-` 不能误报。"""
+    bad = GOOD.replace("| 样本期 | 2012-2025 |", "| 样本期 | - |")
+    assert any("样本期" in p for p in _ignore(tmp_path, bad))
+    assert _ignore(tmp_path, GOOD) == []
+
+
+# ---------------------------------------------------------------- I2 畸形 manifest
+
+
+MALFORMED_PAYLOADS = {
+    "顶层是列表": "[]",
+    "reports 是字符串": '{"reports": "abc"}',
+    "reports 里是字符串": '{"reports": ["abc"]}',
+    "extract_path 为 null": '{"reports": [{"id": "111", "extract_path": null}]}',
+    "reports 为 null": '{"reports": null}',
+    "reports 为空": '{"reports": []}',
+    "缺少 reports": '{"version": 1}',
+}
+
+
+def _manifest_root(tmp_path, payload: bytes):
+    reports_dir = tmp_path / "docs" / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "extract.md").write_text(GOOD, encoding="utf-8")
+    (reports_dir / "manifest.json").write_bytes(payload)
+    return tmp_path
+
+
+def test_malformed_manifest_returns_problems(tmp_path):
+    """七种畸形形状都不能抛异常，每种至少一条问题。"""
+    for i, (label, payload) in enumerate(MALFORMED_PAYLOADS.items()):
+        root = _manifest_root(tmp_path / f"case{i}", payload.encode("utf-8"))
+        out = check_report_extracts.check_all(root)
+        assert isinstance(out, dict), label
+        assert out, label
+        assert any(out.values()), label
+
+
+def test_manifest_not_utf8_returns_problem(tmp_path):
+    root = _manifest_root(tmp_path / "bad", b"\xff\xfe\x00\x00\x80\x81")
+    out = check_report_extracts.check_all(root)
+    assert out
+    assert any("manifest" in p for problems in out.values() for p in problems)
+
+
+# ---------------------------------------------------------------- I3 围栏与截断
+
+
+def test_whole_file_in_fence_fails(tmp_path):
+    """整篇包在围栏块里等于没有真标题，不能通过。"""
+    problems = _ignore(tmp_path, "```markdown\n" + GOOD + "```\n")
+    assert problems
+    assert any("缺少标题" in p for p in problems)
+
+
+def test_unknown_heading_truncating_perf_reported(tmp_path):
+    """§4 中插入未知二级标题会截断绩效表，必须点名，不能静默放过。"""
+    bad = GOOD.replace(
+        "| 年化 | 8.97% | 组合-年化 | p3 |\n",
+        "| 年化 | 8.97% | 组合-年化 | p3 |\n\n## 分年度明细\n| 年份 | 数值 | 口径 |\n|---|---|---|\n"
+        "| 2020 | 1% | 乱写 |\n",
+    )
+    problems = _ignore(tmp_path, bad)
+    assert any("绩效" in p and "未知标题" in p for p in problems)
+
+
+def test_fenced_heading_not_counted_as_duplicate(tmp_path):
+    """围栏里引用的标题不算真标题，不能报重复。"""
+    ok = GOOD.replace("理由：需补指数数据。", "理由：需补指数数据。\n\n```\n## 0 识别\n```")
+    assert _ignore(tmp_path, ok) == []
+
+
+# ---------------------------------------------------------------- M1 矛盾取值
+
+
+def test_contradictory_verdict_reported(tmp_path):
+    bad = GOOD.replace("理由：需补指数数据。", "能否在 bt 框架复现：不能")
+    problems = _ignore(tmp_path, bad)
+    assert any("矛盾" in p for p in problems)
+
+
+def test_second_conflicting_confidence_reported(tmp_path):
+    bad = GOOD.replace("- 置信度：中", "- 置信度：中\n- 置信度：高")
+    assert any("矛盾" in p for p in _ignore(tmp_path, bad))
+
+
+# ---------------------------------------------------------------- M3 强调符
+
+
+def test_emphasis_around_enum_passes(tmp_path):
+    ok = GOOD.replace("- 置信度：中", "- 置信度：**中**").replace(
+        "| 8.97% | 组合-年化 | p3 |", "| 8.97% | **组合-年化** | p3 |"
+    )
+    assert _ignore(tmp_path, ok) == []
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def test_cli_exit_codes(tmp_path, capsys):
+    """干净文件 --strict 返 0，有问题返 1，非 strict 有问题也返 0。"""
+    root = _make_root(tmp_path, GOOD)
+    (root / "extracts" / "222.md").write_text(GOOD, encoding="utf-8")
+    base = str(root.parent.parent)
+    assert check_report_extracts.main(["--root", base, "--strict"]) == 0
+    capsys.readouterr()
+
+    (root / "extracts" / "111.md").write_text(
+        GOOD.replace("一句话。", "TODO"), encoding="utf-8"
+    )
+    assert check_report_extracts.main(["--root", base, "--strict"]) == 1
+    assert check_report_extracts.main(["--root", base]) == 0

@@ -1,11 +1,14 @@
-"""校验研报 extract 的八节结构与关键枚举。
+"""校验研报 extract 的八节结构、关键枚举与内容下限。
 
 纪律：
 - 只返回问题列表，不抛异常。文件不存在、读不动、不是 UTF-8，都归到问题列表。
 - 八节标题按前缀匹配。标题后跟文字仍算存在，标题重复单独报一条。
+- 围栏代码块内的行不算标题，也不算表格。整篇包在围栏里会因缺标题而失败。
 - 「口径」列按表头文字定位，不写死列号。绩效表可能有 5 列或更多。
+- 骨架在不算通过。绩效表必须有数据行，数值不能为空，`原文为图，未能提取` 是合法数值。
+- 空表、空单元格、`—`、`-`、`N/A`、`待定`、`未知`、`{占位}` 都算没写。只查必填单元格，不全局扫。
 - 「未披露」只认紧邻的「原文」二字。`原文中未披露` 仍算裸的，Task 6 的指令会锁死这个写法。
-- `check_all` 对缺失的 extract 文件报一条问题，不静默跳过。
+- `check_all` 对缺失的 extract 文件报一条问题，对畸形 manifest 报一条总体问题，不抛异常。
 
 用法：
     .venv\\Scripts\\python.exe scripts/check_report_extracts.py --strict
@@ -14,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -29,9 +33,14 @@ HEADINGS = [
     "## 7 提取完整性",
 ]
 
+HEADING_IDENT = "## 0 识别"
+HEADING_HYPOTHESIS = "## 1 投资假设"
+HEADING_SIGNAL = "## 2 信号构造"
+HEADING_BACKTEST = "## 3 回测设置"
 HEADING_PERF = "## 4 绩效"
 HEADING_PORTABILITY = "## 5 可移植性与风险"
 HEADING_VERDICT = "## 6 复现判断"
+HEADING_COMPLETENESS = "## 7 提取完整性"
 
 CALIBERS = {"组合-年化", "组合-累计", "超额-年化", "超额-累计", "年内"}
 VERDICTS = {"能", "改造成能", "不能"}
@@ -40,12 +49,32 @@ CONFIDENCES = {"高", "中", "低"}
 VERDICT_KEY = "能否在 bt 框架复现"
 CONFIDENCE_KEY = "置信度"
 CALIBER_HEADER = "口径"
+VALUE_HEADER = "数值"
+SIGNAL_HEADER = "信号"
 
+# 图表数字的唯一合法写法，计划里已固定，不当作占位符。
+CHART_NOTE = "原文为图，未能提取"
+
+# §0 与 §3 的表格下限：行数与必填键。
+KV_SECTIONS = (
+    (HEADING_IDENT, 3, ("机构", "发布日期", "报告ID")),
+    (HEADING_BACKTEST, 3, ("样本期", "调仓频率", "成本假设")),
+)
+
+COMPLETENESS_ITEMS = ("来自正文", "来自图表（未提取）", "原文未披露")
+
+# 全局占位符，出现在任何位置都报。
 PLACEHOLDER_WORDS = ("TODO", "TBD", "待补")
+
+# 必填单元格里的占位符。只查必填单元格，避免把 §2 备注列的 `-` 当问题。
+PLACEHOLDER_CELLS = {"", "—", "–", "-", "N/A", "n/a", "待定", "未知"}
+
+EMPHASIS_CHARS = "*`"
 BARE_MARK = "未披露"
 MARK_OK_PREFIX = "原文"
 TRAILING_PUNCT = "。.，"
 
+FENCE_MARKS = ("```", "~~~")
 SEPARATOR_RE = re.compile(r"^[\s|:-]+$")
 
 
@@ -55,6 +84,20 @@ def _heading_of(line: str) -> str | None:
         if line.startswith(heading):
             return heading
     return None
+
+
+def _fence_mask(lines: list[str]) -> list[bool]:
+    """标记围栏代码块内的行，含围栏标记行自身。"""
+    mask: list[bool] = []
+    inside = False
+    for line in lines:
+        body = line.strip()
+        if body.startswith(FENCE_MARKS):
+            mask.append(True)
+            inside = not inside
+            continue
+        mask.append(inside)
+    return mask
 
 
 def _read_text(path: Path) -> tuple[str | None, str | None]:
@@ -67,26 +110,43 @@ def _read_text(path: Path) -> tuple[str | None, str | None]:
         return None, f"读取失败：{type(exc).__name__}: {exc}"
 
 
-def _sections(lines: list[str]) -> dict[str, list[tuple[int, str]]]:
-    """按二级标题切段。值是 `(行号, 原文)` 列表，含标题行自身。"""
+def _sections(
+    lines: list[str], mask: list[bool]
+) -> tuple[dict[str, list[tuple[int, str]]], list[tuple[int, str, str]]]:
+    """按二级标题切段。返回 `(段落表, 未知标题列表)`。
+
+    段落表的值是 `(行号, 原文)`，含标题行自身。围栏内的行两个返回值都不收。
+    未知标题列表的元素是 `(行号, 原文, 所在段落)`。
+    """
     sections: dict[str, list[tuple[int, str]]] = {}
+    unknown: list[tuple[int, str, str]] = []
     current: str | None = None
-    for lineno, line in enumerate(lines, start=1):
+    for index, line in enumerate(lines):
+        lineno = index + 1
+        if mask[index]:
+            continue
         heading = _heading_of(line)
         if heading is not None:
             current = heading
             sections.setdefault(heading, []).append((lineno, line))
             continue
         if line.strip().startswith("## "):
+            if current is not None:
+                unknown.append((lineno, line.strip(), current))
             current = None
             continue
         if current is not None:
             sections[current].append((lineno, line))
-    return sections
+    return sections, unknown
+
+
+def _strip_emphasis(text: str) -> str:
+    """剥掉 Markdown 强调符与反引号，避免 `**中**` 被当成非法值。"""
+    return text.strip().strip(EMPHASIS_CHARS).strip()
 
 
 def _cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return [_strip_emphasis(cell) for cell in line.strip().strip("|").split("|")]
 
 
 def _is_separator(line: str) -> bool:
@@ -95,11 +155,36 @@ def _is_separator(line: str) -> bool:
     return bool(body) and body.startswith("|") and bool(SEPARATOR_RE.match(body)) and "-" in body
 
 
-def _check_headings(lines: list[str]) -> list[str]:
+def _is_placeholder_cell(value: str) -> bool:
+    """必填单元格是否等于没写。空、短横线、N/A、待定、`{占位}` 都算没写。"""
+    cell = _strip_emphasis(value)
+    if cell in PLACEHOLDER_CELLS:
+        return True
+    if cell.upper() in {"N/A", "NA", "TODO", "TBD"}:
+        return True
+    return cell.startswith("{") and cell.endswith("}")
+
+
+def _first_table(
+    section: list[tuple[int, str]],
+) -> tuple[list[str], list[tuple[int, str]]] | None:
+    """取段落里第一张表。返回 `(表头, 数据行)`，找不到返回 None。"""
+    rows = [(lineno, line) for lineno, line in section if line.strip().startswith("|")]
+    for i in range(len(rows) - 1):
+        if _is_separator(rows[i + 1][1]):
+            header = _cells(rows[i][1])
+            data = [(n, l) for n, l in rows[i + 2 :] if not _is_separator(l)]
+            return header, data
+    return None
+
+
+def _check_headings(lines: list[str], mask: list[bool]) -> list[str]:
     """检查八节是否齐全、是否重复、是否按序。"""
     problems: list[str] = []
     seen_order: list[str] = []
-    for line in lines:
+    for index, line in enumerate(lines):
+        if mask[index]:
+            continue
         heading = _heading_of(line)
         if heading is not None:
             seen_order.append(heading)
@@ -123,67 +208,173 @@ def _check_headings(lines: list[str]) -> list[str]:
     return problems
 
 
-def _check_calibers(section: list[tuple[int, str]]) -> list[str]:
-    """绩效表逐行校验口径列。列号来自 `口径` 表头。"""
-    rows = [(lineno, line) for lineno, line in section if line.strip().startswith("|")]
-    header_at = None
-    header_cells: list[str] = []
-    for i, (_, line) in enumerate(rows[:-1]):
-        if _is_separator(rows[i + 1][1]):
-            header_at = i
-            header_cells = _cells(line)
-            break
-    if header_at is None:
-        return [f"「{HEADING_PERF}」表缺少「{CALIBER_HEADER}」列"]
+def _check_unknown_in_perf(unknown: list[tuple[int, str, str]]) -> list[str]:
+    """绩效表被未知标题截断时要点名，不能静默少查一张表。"""
+    problems: list[str] = []
+    for lineno, text, where in unknown:
+        if where == HEADING_PERF:
+            problems.append(f"「{HEADING_PERF}」内出现未知标题，绩效表可能被截断")
+        else:
+            problems.append(f"「{where}」第 {lineno} 行出现未知标题「{text}」，该节可能被截断")
+    return problems
 
-    if CALIBER_HEADER not in header_cells:
+
+def _check_perf_table(section: list[tuple[int, str]]) -> list[str]:
+    """绩效表逐行校验：表要有数据行，数值要写，口径要在枚举内。"""
+    table = _first_table(section)
+    if table is None:
         return [f"「{HEADING_PERF}」表缺少「{CALIBER_HEADER}」列"]
-    index = header_cells.index(CALIBER_HEADER)
+    header, data = table
+    if CALIBER_HEADER not in header:
+        return [f"「{HEADING_PERF}」表缺少「{CALIBER_HEADER}」列"]
+    caliber_at = header.index(CALIBER_HEADER)
 
     problems: list[str] = []
-    for lineno, line in rows[header_at + 2 :]:
-        if _is_separator(line):
-            continue
+    value_at = header.index(VALUE_HEADER) if VALUE_HEADER in header else None
+    if value_at is None:
+        problems.append(f"「{HEADING_PERF}」表缺少「{VALUE_HEADER}」列")
+
+    if not data:
+        problems.append(f"「{HEADING_PERF}」表没有数据行")
+        return problems
+
+    for lineno, line in data:
         cells = _cells(line)
-        if index >= len(cells) or not cells[index]:
+        if value_at is not None:
+            value = cells[value_at] if value_at < len(cells) else ""
+            if value != CHART_NOTE and _is_placeholder_cell(value):
+                problems.append(f"「{HEADING_PERF}」第 {lineno} 行数值为空")
+        caliber = cells[caliber_at] if caliber_at < len(cells) else ""
+        if _is_placeholder_cell(caliber):
             problems.append(f"「{HEADING_PERF}」第 {lineno} 行缺少口径值")
+        elif caliber not in CALIBERS:
+            problems.append(f"「{HEADING_PERF}」第 {lineno} 行口径值「{caliber}」不在枚举内")
+    return problems
+
+
+def _check_kv_table(
+    section: list[tuple[int, str]], heading: str, min_rows: int, required: tuple[str, ...]
+) -> list[str]:
+    """两列键值表的下限：多少行有内容，哪几个键必须非空。"""
+    table = _first_table(section)
+    if table is None:
+        return [f"「{heading}」缺少表格"]
+    _, data = table
+    filled = 0
+    pairs: dict[str, list[str]] = {}
+    for _, line in data:
+        cells = _cells(line)
+        key = cells[0] if cells else ""
+        value = cells[1] if len(cells) > 1 else ""
+        if key:
+            pairs.setdefault(key, []).append(value)
+        if not _is_placeholder_cell(value):
+            filled += 1
+
+    problems: list[str] = []
+    if filled < min_rows:
+        problems.append(f"「{heading}」至少需要 {min_rows} 行有内容，当前 {filled} 行")
+    for key in required:
+        values = pairs.get(key)
+        if values is None:
+            problems.append(f"「{heading}」缺少必填项「{key}」")
+        elif all(_is_placeholder_cell(value) for value in values):
+            problems.append(f"「{heading}」必填项「{key}」的值为空")
+    return problems
+
+
+def _check_signal_table(section: list[tuple[int, str]]) -> list[str]:
+    """信号表至少一行数据行，且每行「信号」列非空。"""
+    table = _first_table(section)
+    if table is None:
+        return [f"「{HEADING_SIGNAL}」缺少表格"]
+    header, data = table
+    if SIGNAL_HEADER not in header:
+        return [f"「{HEADING_SIGNAL}」表缺少「{SIGNAL_HEADER}」列"]
+    if not data:
+        return [f"「{HEADING_SIGNAL}」表没有数据行"]
+    signal_at = header.index(SIGNAL_HEADER)
+    problems: list[str] = []
+    for lineno, line in data:
+        cells = _cells(line)
+        value = cells[signal_at] if signal_at < len(cells) else ""
+        if _is_placeholder_cell(value):
+            problems.append(f"「{HEADING_SIGNAL}」第 {lineno} 行信号为空")
+    return problems
+
+
+def _check_prose(section: list[tuple[int, str]], heading: str) -> list[str]:
+    """段落至少要有一行实词，不能只剩标题。"""
+    for index, (_, line) in enumerate(section):
+        if index == 0:
             continue
-        value = cells[index]
-        if value not in CALIBERS:
-            problems.append(
-                f"「{HEADING_PERF}」第 {lineno} 行口径值「{value}」不在枚举内"
-            )
+        body = _strip_emphasis(line)
+        if body and not _is_placeholder_cell(body):
+            return []
+    return [f"「{heading}」没有任何内容"]
+
+
+def _check_completeness(section: list[tuple[int, str]]) -> list[str]:
+    """§7 三个 bullet 的值都必须非空。"""
+    problems: list[str] = []
+    for key in COMPLETENESS_ITEMS:
+        values: list[str | None] = []
+        for _, line in section:
+            body = line.strip().lstrip("-").strip()
+            if body.startswith(key):
+                values.append(_value_after_colon(body))
+        if not values:
+            problems.append(f"「{HEADING_COMPLETENESS}」缺少「{key}」项")
+        elif all(v is None or _is_placeholder_cell(v) for v in values):
+            problems.append(f"「{HEADING_COMPLETENESS}」的「{key}」值为空")
     return problems
 
 
 def _value_after_colon(line: str) -> str | None:
-    """取第一个冒号之后的内容，去空白并去尾部标点。中英文冒号都接。"""
+    """取第一个冒号之后的内容，去空白、强调符与尾部标点。中英文冒号都接。"""
     positions = [idx for idx in (line.find("："), line.find(":")) if idx >= 0]
     if not positions:
         return None
-    raw = line[min(positions) + 1 :]
-    value = raw.strip()
+    value = _strip_emphasis(line[min(positions) + 1 :])
     while value and value[-1] in TRAILING_PUNCT:
-        value = value[:-1].strip()
+        value = _strip_emphasis(value[:-1])
     return value
 
 
-def _check_enum_line(
+def _check_enum_lines(
     section: list[tuple[int, str]],
     key: str,
     allowed: set[str],
     where: str,
 ) -> list[str]:
-    """在指定段落里找关键行，校验冒号后的取值。"""
-    for lineno, line in section:
-        if key not in line:
-            continue
+    """逐行校验关键键行，取值互相矛盾时单独报一条。"""
+    hits = [(lineno, line) for lineno, line in section if key in line]
+    if not hits:
+        return [f"「{where}」缺少「{key}」行"]
+
+    problems: list[str] = []
+    seen: list[str] = []
+    for lineno, line in hits:
         value = _value_after_colon(line)
+        if value is not None:
+            seen.append(value)
         if value in allowed:
-            return []
+            continue
         shown = value if value is not None else ""
-        return [f"「{where}」{key}取值「{shown}」不在枚举内，可选 {'、'.join(sorted(allowed))}"]
-    return [f"「{where}」缺少「{key}」行"]
+        problems.append(
+            f"「{where}」第 {lineno} 行 {key} 取值「{shown}」不在枚举内，"
+            f"可选 {'、'.join(sorted(allowed))}"
+        )
+
+    distinct: list[str] = []
+    for value in seen:
+        if value not in distinct:
+            distinct.append(value)
+    if len(distinct) > 1:
+        problems.append(
+            f"「{where}」{key} 出现互相矛盾的取值：" + "、".join(distinct)
+        )
+    return problems
 
 
 def _check_placeholders(lines: list[str]) -> list[str]:
@@ -191,8 +382,7 @@ def _check_placeholders(lines: list[str]) -> list[str]:
     for lineno, line in enumerate(lines, start=1):
         lowered = line.lower()
         for word in PLACEHOLDER_WORDS:
-            token = word.lower()
-            if token in lowered:
+            if word.lower() in lowered:
                 problems.append(f"第 {lineno} 行出现占位符 {word}")
     return problems
 
@@ -207,9 +397,7 @@ def _check_bare_undisclosed(lines: list[str]) -> list[str]:
             if idx < 0:
                 break
             if line[max(0, idx - len(MARK_OK_PREFIX)) : idx] != MARK_OK_PREFIX:
-                problems.append(
-                    f"第 {lineno} 行出现裸的「未披露」（应写「原文未披露」）"
-                )
+                problems.append(f"第 {lineno} 行出现裸的「未披露」（应写「原文未披露」）")
             start = idx + len(BARE_MARK)
     return problems
 
@@ -220,58 +408,111 @@ def check_file(path: Path) -> list[str]:
     if error is not None:
         return [error]
     lines = (text or "").splitlines()
-    sections = _sections(lines)
+    mask = _fence_mask(lines)
+    sections, unknown = _sections(lines, mask)
 
     problems: list[str] = []
-    problems.extend(_check_headings(lines))
+    problems.extend(_check_headings(lines, mask))
+    problems.extend(_check_unknown_in_perf(unknown))
 
+    for heading, min_rows, required in KV_SECTIONS:
+        if heading in sections:
+            problems.extend(_check_kv_table(sections[heading], heading, min_rows, required))
+
+    if HEADING_HYPOTHESIS in sections:
+        problems.extend(_check_prose(sections[HEADING_HYPOTHESIS], HEADING_HYPOTHESIS))
+    if HEADING_SIGNAL in sections:
+        problems.extend(_check_signal_table(sections[HEADING_SIGNAL]))
     if HEADING_PERF in sections:
-        problems.extend(_check_calibers(sections[HEADING_PERF]))
+        problems.extend(_check_perf_table(sections[HEADING_PERF]))
     if HEADING_VERDICT in sections:
         problems.extend(
-            _check_enum_line(sections[HEADING_VERDICT], VERDICT_KEY, VERDICTS, HEADING_VERDICT[3:])
+            _check_enum_lines(
+                sections[HEADING_VERDICT], VERDICT_KEY, VERDICTS, HEADING_VERDICT[3:]
+            )
         )
     if HEADING_PORTABILITY in sections:
         problems.extend(
-            _check_enum_line(
-                sections[HEADING_PORTABILITY], CONFIDENCE_KEY, CONFIDENCES, HEADING_PORTABILITY[3:]
+            _check_enum_lines(
+                sections[HEADING_PORTABILITY],
+                CONFIDENCE_KEY,
+                CONFIDENCES,
+                HEADING_PORTABILITY[3:],
             )
         )
+    if HEADING_COMPLETENESS in sections:
+        problems.extend(_check_completeness(sections[HEADING_COMPLETENESS]))
+
     problems.extend(_check_placeholders(lines))
     problems.extend(_check_bare_undisclosed(lines))
     return problems
 
 
-def _resolve(root: Path, value: str | Path) -> Path:
+def _resolve(root: Path, value: str) -> Path:
     """manifest 存仓库相对路径，测试里可能是绝对路径，两种都接。"""
     path = Path(value)
     return path if path.is_absolute() else Path(root) / path
 
 
-def check_all(root: Path) -> dict[str, list[str]]:
-    """按 manifest 校验全部篇目。键是 id，缺失的 extract 也留一条问题。"""
-    root = Path(root)
-    manifest_path = root / "docs" / "reports" / "manifest.json"
+def _load_manifest(root: Path) -> tuple[dict | None, list[str]]:
+    """读 manifest 并校验形状。第二个返回值非空表示整份不可用。"""
+    path = root / "docs" / "reports" / "manifest.json"
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"manifest": [f"缺少 manifest 文件: {manifest_path}"]}
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"manifest": [f"读取 manifest 失败: {type(exc).__name__}: {exc}"]}
+        return None, [f"缺少 manifest 文件: {path}"]
+    except (OSError, ValueError) as exc:
+        return None, [f"读取 manifest 失败: {type(exc).__name__}: {exc}"]
+
+    try:
+        manifest = json.loads(raw)
+    except ValueError as exc:
+        return None, [f"manifest 不是合法 JSON: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return None, [f"manifest 顶层不是对象，实际是 {type(manifest).__name__}"]
+    reports = manifest.get("reports")
+    if reports is None:
+        return None, ["manifest 缺少 reports 字段"]
+    if not isinstance(reports, list):
+        return None, [f"manifest 的 reports 不是列表，实际是 {type(reports).__name__}"]
+    if not reports:
+        return None, ["manifest 没有记录"]
+    return manifest, []
+
+
+def check_all(root: Path) -> dict[str, list[str]]:
+    """按 manifest 校验全部篇目。键是 id，缺失的文件与畸形条目都留一条问题。"""
+    root = Path(root)
+    manifest, fatal = _load_manifest(root)
+    if manifest is None:
+        return {"manifest": fatal}
 
     results: dict[str, list[str]] = {}
-    for report in manifest.get("reports", []):
-        rid = str(report.get("id"))
-        path = _resolve(root, report.get("extract_path", ""))
+    structure: list[str] = []
+    for index, report in enumerate(manifest["reports"], start=1):
+        if not isinstance(report, dict):
+            structure.append(f"manifest 第 {index} 条不是对象")
+            continue
+        rid = report.get("id")
+        key = str(rid) if rid not in (None, "") else f"第{index}条"
+        value = report.get("extract_path")
+        if not isinstance(value, (str, os.PathLike)) or not str(value).strip():
+            results[key] = [f"extract_path 不是有效路径: {value!r}"]
+            continue
+        path = _resolve(root, str(value))
         if not path.is_file():
-            results[rid] = [f"缺少 extract 文件: {path}"]
+            results[key] = [f"缺少 extract 文件: {path}"]
         else:
-            results[rid] = check_file(path)
+            results[key] = check_file(path)
+
+    if structure:
+        results["manifest"] = structure
     return results
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="校验研报 extract 的八节结构与关键枚举")
+    parser = argparse.ArgumentParser(description="校验研报 extract 的八节结构与内容下限")
     parser.add_argument("--root", default=".", help="仓库根目录（默认当前目录）")
     parser.add_argument("--strict", action="store_true", help="有任何问题就以退出码 1 结束")
     args = parser.parse_args(argv)
@@ -291,9 +532,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {problem}")
 
     if failed:
-        print(f"共 {len(results)} 篇，{failed} 篇有问题，合计 {total} 条")
+        print(f"共 {len(results)} 项，{failed} 项有问题，合计 {total} 条")
         return 1 if args.strict else 0
-    print(f"共 {len(results)} 篇，全部通过")
+    print(f"共 {len(results)} 项，全部通过")
     return 0
 
 
