@@ -1,13 +1,15 @@
 """抓取研报 PDF、抽取正文文本、回写 manifest 状态。
 
 纪律：
-- 状态三态：`ok`（下载成功且 `chars >= 1000`）、`scanned`（下载成功但 `chars < 1000`，
-  说明 PDF 是纯图片）、`error`（下载或解析失败）；
-- 重试只覆盖网络异常与 HTTP 5xx，4xx 不重试（404 不会自愈）；
-- `sha256` 是下载到的 PDF 原始字节的 hex 摘要；
-- 写 PDF 与 raw 文本前先建父目录：真实 clone 里 `docs/reports/pdf/` 不存在；
-- manifest 落盘格式固定 `json.dump(..., ensure_ascii=False, indent=1)` 且结尾补一个换行，
-  避免 Task 3 回写时 547 行全量 churn 或中文标题被转义。
+- 状态三态。`ok` 表示下载成功且 `chars >= MIN_CHARS_OK`。`scanned` 表示下载成功但
+  非空白字符太少，PDF 大概是纯图片。`error` 表示下载、校验或解析失败。
+- 重试只覆盖网络异常与 HTTP 5xx。4xx 不重试，404 不会自愈。
+- `sha256` 是下载到的 PDF 原始字节的 hex 摘要。
+- 响应体必须以 `%PDF` 开头，或 Content-Type 含 `application/pdf`。拦截页不允许当正文。
+- 写 PDF 与 raw 文本前先建父目录。真实 clone 里 `docs/reports/pdf/` 不存在。
+- PDF 先落 `.part`，解析成功后才 `replace` 到正式路径。解析失败不动上一份好文件。
+- manifest 落盘格式固定 `json.dump(..., ensure_ascii=False, indent=1)` 并补一个结尾换行。
+  这样 Task 3 回写只改 status 字段，不会 547 行全量 churn，也不会转义中文标题。
 
 用法：
     .venv\\Scripts\\python.exe scripts\\fetch_report_pdfs.py --only 8866383 --retries 2
@@ -17,8 +19,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -30,17 +34,25 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 
+# 每次抓取前必须清空的字段。否则上一轮的成功值会残留成 "已知" 值。
+VOLATILE_FIELDS = ("http_status", "bytes", "pages", "chars", "sha256", "error", "extract_note")
+
 
 def _extract_text(path: str | Path) -> tuple[str, int]:
     """返回 `(正文, 页数)`。PDF 解析失败时抛异常，由调用方归到 error。"""
-    import fitz  # PyMuPDF，延迟导入，测试里 monkeypatch 掉
+    import pymupdf  # 延迟导入，测试里 monkeypatch 掉
 
-    doc = fitz.open(str(path))
+    doc = pymupdf.open(str(path))
     try:
         chunks = [page.get_text() for page in doc]
         return "\n".join(chunks), doc.page_count
     finally:
         doc.close()
+
+
+def _count_nonws(text: str | None) -> int:
+    """统计非空白字符数。扫描件抽出来是 0 附近，不会被页间换行凑出假字数。"""
+    return sum(1 for ch in (text or "") if not ch.isspace())
 
 
 def _sha256(content: bytes) -> str:
@@ -53,21 +65,47 @@ def _resolve(root: Path, value: str | Path) -> Path:
     return path if path.is_absolute() else Path(root) / path
 
 
-def _write_text_atomic(path: Path, content: bytes) -> None:
+def _part_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.part-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+
+
+def _stage_bytes(path: Path, content: bytes) -> Path:
+    """把内容写进同目录临时文件并返回它的路径。调用方负责 replace 或清理。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
+    tmp = _part_path(path)
     tmp.write_bytes(content)
-    tmp.replace(path)
+    return tmp
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _part_path(path)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _write_manifest(root: Path, manifest: dict) -> Path:
-    """固定 manifest 落盘格式：1 空格缩进、中文不转义、结尾一个换行。"""
+    """固定 manifest 落盘格式，并原子替换，避免中途崩掉毁掉整批状态。"""
     path = Path(root) / "docs" / "reports" / "manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
+    tmp = _part_path(path)
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=1)
         fh.write("\n")
+    os.replace(tmp, path)
     return path
+
+
+def _is_pdf_response(resp: Any, content: bytes) -> bool:
+    """magic 优先，Content-Type 兜底。200 的拦截页两个都不满足。"""
+    if content[:4] == b"%PDF":
+        return True
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        ctype = str(headers.get("Content-Type", "") or "").lower()
+    except Exception:
+        ctype = ""
+    return "application/pdf" in ctype
 
 
 def _should_retry(status: int | None) -> bool:
@@ -83,8 +121,8 @@ def fetch_one(
 ) -> dict:
     """下载单篇 PDF，抽正文，返回更新后的 report 字典。不修改入参。"""
     out = dict(report)
-    out["error"] = None
-    out["http_status"] = None
+    for field in VOLATILE_FIELDS:
+        out[field] = None
 
     url = out.get("url")
     if not url:
@@ -103,17 +141,14 @@ def fetch_one(
             last_error = f"{type(exc).__name__}: {exc}"
             resp, status = None, None
         else:
-            last_error = ""
             if status < 400:
+                last_error = ""
                 break
             last_error = f"HTTP {status}"
             if not _should_retry(status):
                 break
-        out["http_status"] = status
         if attempt < retries and _should_retry(status):
             time.sleep(RETRY_SLEEP_SECONDS)
-            continue
-        break
 
     out["http_status"] = status
     if resp is None or status is None or status >= 400:
@@ -123,36 +158,54 @@ def fetch_one(
 
     content = resp.content or b""
     out["bytes"] = len(content)
+    if not _is_pdf_response(resp, content):
+        out["fetch_status"] = "error"
+        head = content[:8]
+        out["error"] = f"非 PDF 响应 (首 8 字节={head!r}, 共 {len(content)} 字节)"
+        return out
     out["sha256"] = _sha256(content)
 
     pdf_path = _resolve(root, out["pdf_path"])
     raw_path = _resolve(root, out["raw_path"])
     try:
-        _write_text_atomic(pdf_path, content)
+        staged = _stage_bytes(pdf_path, content)
     except OSError as exc:
         out["fetch_status"] = "error"
         out["error"] = f"写 PDF 失败: {exc}"
         return out
 
     try:
-        text, pages = _extract_text(pdf_path)
-    except Exception as exc:  # 解析失败也算 error
+        text, pages = _extract_text(staged)
+    except Exception as exc:  # 解析失败也算 error，上一份好文件原样保留
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
         out["fetch_status"] = "error"
         out["error"] = f"解析失败: {type(exc).__name__}: {exc}"
         return out
 
-    chars = len(text or "")
+    chars = _count_nonws(text)
     out["pages"] = pages
     out["chars"] = chars
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_path.write_text(text or "", encoding="utf-8")
+    if pages > 0 and chars == 0:
+        out["extract_note"] = "empty_text"
+
+    try:
+        os.replace(staged, pdf_path)
+        _write_text_atomic(raw_path, text or "")
+    except OSError as exc:
+        out["fetch_status"] = "error"
+        out["error"] = f"落盘失败: {exc}"
+        return out
 
     if chars >= MIN_CHARS_OK:
         out["fetch_status"] = "ok"
         out["error"] = None
     else:
         out["fetch_status"] = "scanned"
-        out["error"] = f"正文仅 {chars} 字（{pages} 页），疑似扫描版"
+        note = "，解析器返回空白" if out["extract_note"] else ""
+        out["error"] = f"正文仅 {chars} 个非空白字符（{pages} 页），疑似扫描版{note}"
     return out
 
 
@@ -165,7 +218,10 @@ def fetch_all(
     retries: int = 2,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> dict:
-    """按 manifest 批量抓取，回写 manifest 并落盘。"""
+    """按 manifest 批量抓取，回写 manifest 并落盘。
+
+    `only=None` 表示全抓。`only=[]` 表示什么都不抓，避免空列表被误当成全抓。
+    """
     root = Path(root)
     if manifest is None:
         manifest = json.loads(
@@ -174,7 +230,7 @@ def fetch_all(
     if session is None:
         session = _make_session()
 
-    wanted = set(only) if only else None
+    wanted = set(only) if only is not None else None
     reports: list[dict] = []
     for report in manifest.get("reports", []):
         rid = report.get("id")
