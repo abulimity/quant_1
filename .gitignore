@@ -22,6 +22,7 @@ paper/_extracted.txt
 /docs/reports/raw/
 /docs/reports/**/*.pdf
 /docs/reports/.*.part-*
+/docs/reports/cicc-industry-rotation/*.txt
 
 # Generated reports & artifacts
 reports/**/*.png
