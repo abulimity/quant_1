@@ -3,22 +3,27 @@ requires = ["setuptools>=65"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "etf-rotation"
-version = "1.0.0"
-requires-python = ">=3.10"
+name = "personal-investment-research"
+version = "0.1.0"
+requires-python = ">=3.10,<3.11"
 dependencies = [
-  "pandas>=2.0", "numpy>=1.24", "pyarrow>=14", "duckdb>=0.10",
-  "tushare>=1.4", "TA-Lib>=0.6", "PyPortfolioOpt>=1.5",
-  "bt>=1.0,<=1.2.2", "quantstats>=0.0.62", "scipy>=1.10", "PyYAML>=6.0",
-  "python-dotenv>=1.0", "plotly>=5.0", "yfinance>=1.7",
-  "requests>=2.31", "pymupdf>=1.24",
+  "pandas>=2.0,<3",
+  "numpy>=1.24,<3",
+  "pyarrow>=14",
+  "bt>=1.0,<=1.2.2",
+  "matplotlib>=3.8",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
+[project.scripts]
+investment-research = "investment_research.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["investment_research*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+testpaths = ["tests"]

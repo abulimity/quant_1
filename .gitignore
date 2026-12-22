@@ -1,80 +1,23 @@
-﻿# Python
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.ipynb_checkpoints/
 
-# Environments & secrets
+# Local environment and credentials
 .venv/
 venv/
 .env
 
-# Heavy / derived data (raw parquet + duckdb live in /data/，只忽略仓库根目录)
+# Local data, archives, and generated reports
 /data/
-paper/_extracted.txt
+/archive/
+/to_delete/
+/reports/
 
-# 研报原文与抽取文本（第三方内容，不入库）
-/docs/reports/pdf/
-/docs/reports/raw/
-/docs/reports/**/*.pdf
-/docs/reports/.*.part-*
-/docs/reports/cicc-industry-rotation/*.txt
-
-# Generated reports & artifacts
-reports/**/*.png
-reports/*.csv
-reports/*.parquet
-reports/*.baseline.*
-reports/runs/
-reports/families/
-reports/grid.json
-reports/attribution.json
-reports/ablation.json
-reports/assumption_sensitivity.json
-reports/data_quality.json
-reports/exposure.json
-reports/oos_check.json
-reports/source_crosscheck.json
-reports/signals/
-reports/derived/
-reports/latest.json
-reports/metrics.json
-reports/index.md
-reports/*.html
-# 看板产物是自包含单文件（内联 plotly + 载荷），入库以便 clone 后直接打开。
-# 重建需要 reports/runs 与 data/，二者不入库，所以产物是唯一可看的入口。
-!reports/dashboard.html
-reports/sensitivity.json
-reports/sensitivity_summary.json
-reports/sensitivity/
-reports/legacy/**
-!reports/legacy/README.md
-!reports/legacy/old-runs.txt
-!reports/legacy/pre-remediation/
-reports/legacy/pre-remediation/runs/
-reports/legacy/pre-remediation/families/
-!reports/legacy/pre-remediation/README.md
-!reports/legacy/pre-remediation/old-run-ids.txt
-!reports/legacy/pre-remediation/old-family-ids.txt
-
-# OS
+# Operating system files
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Superpowers SDD workspace (scratch artifacts)
-.superpowers/
-
-# Harness tooling scratch (diagram outputs / ACL recovery)
-.archify/
-.acl-recovery/
-
-# OpenChamber local scratch (screenshots / session probes)
-.openchamber/
-
-# Front-design deliverables (prototype archive too large for git)
-reports/front-design/*.zip
